@@ -938,7 +938,9 @@ async function getTopListDetail(topListItem) {
   if (!client || !topListItem || !topListItem.id) return { musicList: [] };
 
   try {
-    const fileItems = sortFiles(await getAudioFilesFromDirectory(client, topListItem.id, false), getSortMode());
+    const uv = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
+    const recursive = String((uv && uv.playlistRecursive) || "1") !== "0";
+    const fileItems = sortFiles(await getAudioFilesFromDirectory(client, topListItem.id, recursive), getSortMode());
     return { musicList: fileItems.map(mapFileToMusicItem) };
   } catch (error) {
     return { musicList: [] };
@@ -1065,6 +1067,26 @@ async function search(query, page, type) {
       }
     });
 
+    // 祖先/歌手聚合：为每个 searchPath 下的第一层文件夹补一个歌单（点进去可含其子孙全部歌曲）
+    const spList = cachedData.searchPathList && cachedData.searchPathList.length ? cachedData.searchPathList : ["/"];
+    spList.forEach(function (rawSp) {
+      let sp = String(rawSp || "/").trim() || "/";
+      if (sp.length > 1) sp = sp.replace(/\/+$/, "");
+      const prefix = sp === "/" ? "/" : sp + "/";
+      (cachedData.cacheFileList || []).forEach(function (file) {
+        if (!file.filename) return;
+        if (file.filename.indexOf(prefix) !== 0) return;
+        const rest = file.filename.slice(prefix.length);
+        if (rest.indexOf("/") === -1) return;
+        const seg = rest.split("/")[0];
+        if (!seg) return;
+        const folderPath = sp === "/" ? "/" + seg : sp + "/" + seg;
+        if (!sheetMap.has(folderPath)) {
+          sheetMap.set(folderPath, { id: folderPath, platform: "WebDAV(Tag)", title: seg, artist: "WebDAV(Tag)" });
+        }
+      });
+    });
+
     const allSheets = Array.from(sheetMap.values());
     const filteredSheets = searchTerm
       ? allSheets.filter(function (sheet) { return (sheet.title + " " + sheet.id).toLowerCase().indexOf(searchTerm) !== -1; })
@@ -1107,9 +1129,10 @@ module.exports = {
     { key: "password", name: "密码", type: "password" },
     { key: "searchPath", name: "存放歌曲的路径", hint: "多个路径用逗号分隔，例如: /Music,/Audio" },
     { key: "globalOffset", name: "全局歌词偏移(ms)", hint: "例如: 500(提前半秒) 或 -500(推迟半秒)，默认为 0" },
-    { key: "sortOrder", name: "排序方式", hint: "默认 mtime-desc(修改时间新→旧)；可选 mtime-asc / name / name-desc / path(服务器顺序)" }
+    { key: "sortOrder", name: "排序方式", hint: "默认 mtime-desc(修改时间新→旧)；可选 mtime-asc / name / name-desc / path(服务器顺序)" },
+    { key: "playlistRecursive", name: "歌单递归包含子目录", hint: "1=点开歌单包含其所有子目录歌曲(默认)；0=只列该文件夹直属歌曲" }
   ],
-  version: "0.4.7",
+  version: "0.4.8",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
