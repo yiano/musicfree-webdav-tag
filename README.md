@@ -10,6 +10,7 @@
 - 读取内嵌歌词：FLAC(Vorbis Comment)、MP3(ID3v2 USLT)、OGG、MP4(©lyr)、APE
 - 读取内嵌专辑名（TALB / album 标签）
 - **旁挂 `.lrc` 歌词**：内嵌标签没有歌词时，自动读同目录同名的 `歌名.lrc`
+- **作者（歌手）页**：把 `searchPath` 下第一层文件夹映射为歌手，点开可看其歌曲/专辑（基于目录缓存，不额外请求）
 - **搜索增强**：支持同名别名（如 `夜鹿=ヨルシカ|Yorushika`）、空格分词多关键词，忽略全/半角与括号内容
 - **逐字歌词**：支持以下写法，统一转成 MusicFree 1.0.1+ 的结构化 `lines`
   - 行内逐字 LRC：`[00:00.00]桃[00:00.04]花[00:00.23]诺`（QQ音乐 / LDDC 导出常见）
@@ -77,7 +78,6 @@ https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/subscription.j
 
 「排行榜」页现在提供几个入口（分页，每页 100 首）：
 
-- **全部歌曲**：整个 `searchPath` 下的所有歌，分页加载；
 - **随机 100**：随机抽 100 首（自动排除 伴奏 / inst / 纯音乐 / karaoke 等）；
 - 每个 `searchPath` 路径：点开递归列出该路径下歌曲。
 
@@ -87,6 +87,7 @@ https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/subscription.j
 
 - 歌词优先内嵌标签，其次同目录 `.lrc`；两者都没有就没有歌词（专辑名仍只来自标签）；
 - 不读取封面；
+- 歌曲「时长」列不显示（需要逐首读取音频头计算，会让列表明显变慢，故未实现）；
 - 取标签请求双通道：安卓用 fetch、桌面/失败时回退 axios；文件名含空格/非 ASCII 时自动 URL 编码重试；
 - 兼容「ID3v2 头 + FLAC」这类不规范容器（歌词在 FLAC 的 Vorbis Comment 里也能读到）；
 - 主要在安卓端实测，桌面端未充分验证；
