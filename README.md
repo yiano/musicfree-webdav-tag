@@ -36,6 +36,16 @@
 | `searchPath` | 存放歌曲的路径，多个用逗号分隔，如 `/Music,/Audio` |
 | `globalOffset` | 全局歌词偏移(ms)，正数提前、负数推迟，默认 0 |
 
+## 订阅导入
+
+MusicFree →「插件设置 → 订阅」，填入：
+
+```
+https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/subscription.json
+```
+
+即可一键安装/更新本插件。
+
 ## 已知限制
 
 - 歌词/专辑完全来自文件内嵌标签，没打标签的歌就没有；
