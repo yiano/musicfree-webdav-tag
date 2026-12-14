@@ -39,6 +39,7 @@
 | `globalOffset` | 全局歌词偏移(ms)，正数提前、负数推迟，默认 0 |
 | `sortOrder` | 排序方式：默认 `mtime-desc`（修改时间新→旧）；可选 `mtime-asc` / `name` / `name-desc` / `path`(服务器顺序) |
 | `playlistRecursive` | 歌单是否递归包含子目录：`1`（默认，点开歌单含其所有子目录歌曲）/ `0`（只列该文件夹直属歌曲） |
+| `playlistTree` | 目录树编号模式：`1`（默认，每个文件夹一层歌单，标题带 `1 / 1.1 / 1.1.2` 编号）/ `0`（旧的平铺模式，只列含歌文件夹） |
 
 ## 订阅导入
 
@@ -49,6 +50,19 @@ https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/subscription.j
 ```
 
 即可一键安装/更新本插件。
+
+## 歌单目录树（playlistTree）
+
+默认开启。`searchPath` 下每一层文件夹都会成为一个歌单，标题带层级编号，例如：
+
+```
+1 周深
+1.1 周深-01_录音室
+1.1.1 专辑
+1.1.1.1 反深代词
+```
+
+点任一歌单默认递归列出它下面的全部歌曲；搜索时按完整路径匹配，搜「周深」会列出整棵子树。设 `playlistTree=0` 可回到旧的平铺模式。
 
 ## 已知限制
 
