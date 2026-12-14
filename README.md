@@ -64,6 +64,11 @@ https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/subscription.j
 
 点任一歌单默认递归列出它下面的全部歌曲；搜索时按完整路径匹配，搜「周深」会列出整棵子树。设 `playlistTree=0` 可回到旧的平铺模式。
 
+## 歌单 tab 与 专辑 tab 的区别
+
+- **歌单 tab**：按目录层级展示（`playlistTree` 控制编号），列出**所有层级**的文件夹；点开默认**递归包含子目录**歌曲（`playlistRecursive` 控制）。
+- **专辑 tab**：只列出**直接包含音频文件**的文件夹（即专辑），不列中间层、不做聚合；点开只列该文件夹的**直属**歌曲（不含子目录）。
+
 ## 已知限制
 
 - 歌词/专辑完全来自文件内嵌标签，没打标签的歌就没有；
