@@ -1,0 +1,61 @@
+# MusicFree WebDAV 标签歌词插件
+
+> ⚠️ **AI 生成插件（AI-generated plugin）**：本插件由 AI 辅助编写，仅供学习与自用，请自行评估风险，作者不对任何数据丢失或使用后果负责。
+
+一个给 [MusicFree](https://github.com/maotoumao/MusicFree)（安卓版 / 桌面版）用的 **WebDAV 音源插件**。核心能力：直接从音频文件的内嵌标签里读取**歌词**与**专辑名**，并把常见的逐字歌词格式还原成横向滚动 + 逐字高亮。
+
+## 功能
+
+- 从 WebDAV 扫描音频文件（可多目录、递归），把文件夹映射成歌单
+- 读取内嵌歌词：FLAC(Vorbis Comment)、MP3(ID3v2 USLT)、OGG、MP4(©lyr)、APE
+- 读取内嵌专辑名（TALB / album 标签）
+- **逐字歌词**：支持以下写法，统一转成 MusicFree 1.0.1+ 的结构化 `lines`
+  - 行内逐字 LRC：`[00:00.00]桃[00:00.04]花[00:00.23]诺`（QQ音乐 / LDDC 导出常见）
+  - 增强型 LRC：`<00:00.00>桃<00:00.04>花`
+  - QRC：`(start,dur)` 逐字
+  - KRC：`<off,dur,0>` 逐字
+  - 标准行级 LRC
+- 自动修正「一个字一行」的竖排歌词，重排成正常横向整句
+- 完整路径作为歌曲 ID，重启后能续播
+- 全局歌词偏移（正数提前 / 负数推迟）
+
+## 安装
+
+1. 下载本仓库的 `index.js`；
+2. 打开 MusicFree →「插件管理」→ 添加插件：
+   - 安卓：右上角加号 →「从本地文件安装」或「从网络地址安装」；
+   - 桌面：安装插件 → 本地安装 / 网络链接（链接须以 `.js` 结尾）。
+
+安装后在插件设置里填用户变量：
+
+| 变量 | 说明 |
+| --- | --- |
+| `url` | WebDAV 地址，如 `https://example.com/dav` |
+| `username` | 用户名 |
+| `password` | 密码 |
+| `searchPath` | 存放歌曲的路径，多个用逗号分隔，如 `/Music,/Audio` |
+| `globalOffset` | 全局歌词偏移(ms)，正数提前、负数推迟，默认 0 |
+
+## 已知限制
+
+- 歌词/专辑完全来自文件内嵌标签，没打标签的歌就没有；
+- 不读取封面；
+- 主要在安卓端实测，桌面端未充分验证；
+- 播放前会拉取文件头部 1MB 用于解析标签，超大曲库或超大内嵌封面会稍慢；
+- 文件列表缓存 1 小时，歌曲增删后请稍候或重启插件；
+- 仅支持 WebDAV Basic 认证。
+
+## 致谢 / 来源
+
+本插件基于以下项目改写：
+
+- [maotoumao/MusicFreePlugins](https://gitee.com/maotoumao/MusicFreePlugins)（GPL-3.0）
+- [mcck-tools webdav.js](https://gitee.com/mcck-tools/other/raw/master/musicfree/webdav.js)
+
+## 许可
+
+[GPL-3.0](./LICENSE)。因为基于 GPL-3.0 的 MusicFreePlugins 改写，需沿用同一许可证并保留署名。
+
+## 免责声明
+
+本项目仅供学习交流，插件本身不提供任何音乐内容。请确保你使用/分发的音乐文件合法拥有版权。
