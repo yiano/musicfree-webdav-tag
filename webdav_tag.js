@@ -846,6 +846,53 @@ function sortFiles(files, mode) {
   return arr;
 }
 
+// 根据目录结构生成带层级编号（1 / 1.1 / 1.1.2）的歌单列表
+function buildTreeSheets(spList, files) {
+  const out = [];
+  let counter = 0;
+  (spList || ["/"]).forEach(function (rawSp) {
+    let sp = String(rawSp || "/").trim() || "/";
+    if (sp.length > 1) sp = sp.replace(/\/+$/, "");
+    const prefix = sp === "/" ? "/" : sp + "/";
+    const dirSet = {};
+    (files || []).forEach(function (f) {
+      if (!f.filename) return;
+      if (f.filename.indexOf(prefix) !== 0) return;
+      const segs = f.filename.slice(prefix.length).split("/");
+      segs.pop();
+      let cur = sp === "/" ? "" : sp;
+      for (let i = 0; i < segs.length; i++) {
+        const s = segs[i];
+        if (!s) continue;
+        cur = cur + "/" + s;
+        dirSet[cur] = 1;
+      }
+    });
+    const childrenMap = {};
+    Object.keys(dirSet).forEach(function (dir) {
+      const i = dir.lastIndexOf("/");
+      const parent = i <= 0 ? "/" : dir.slice(0, i);
+      if (!childrenMap[parent]) childrenMap[parent] = [];
+      childrenMap[parent].push(dir);
+    });
+    function walk(path, numPrefix) {
+      const kids = (childrenMap[path] || []).slice().sort(function (a, b) {
+        return naturalCompare(a.split("/").pop(), b.split("/").pop());
+      });
+      for (let k = 0; k < kids.length; k++) {
+        const child = kids[k];
+        const num = numPrefix ? (numPrefix + "." + (k + 1)) : String(k + 1);
+        const name = child.split("/").pop();
+        out.push({ id: child, title: num + " " + name, order: counter++ });
+        walk(child, num);
+      }
+    }
+    walk(sp, "");
+  });
+  out.sort(function (a, b) { return a.order - b.order; });
+  return out;
+}
+
 function buildAlbumString(ext, size, parsedAlbum) {
   const parts = [ext || "AUDIO", formatFileSize(size)];
   if (parsedAlbum && parsedAlbum.trim()) parts.push(parsedAlbum.trim());
@@ -1049,45 +1096,53 @@ async function search(query, page, type) {
     await searchMusic("");
 
     const searchTerm = query ? query.toLowerCase() : "";
+    const uv = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
+    const treeMode = String((uv && uv.playlistTree) || "1") !== "0";
+    const spList = cachedData.searchPathList && cachedData.searchPathList.length ? cachedData.searchPathList : ["/"];
     const sheetMap = new Map();
 
-    (cachedData.cacheFileList || []).forEach(function (file) {
-      if (!file.filename) return;
-      const parts = file.filename.split("/");
-      parts.pop();
-      const folderPath = parts.join("/") || "/";
-      const folderName = parts[parts.length - 1] || "根目录";
-      if (!sheetMap.has(folderPath)) {
-        sheetMap.set(folderPath, {
-          id: folderPath,
-          platform: "WebDAV(Tag)",
-          title: folderName,
-          artist: "WebDAV(Tag)"
-        });
-      }
-    });
-
-    // 祖先/歌手聚合：为每个 searchPath 下的第一层文件夹补一个歌单（点进去可含其子孙全部歌曲）
-    const spList = cachedData.searchPathList && cachedData.searchPathList.length ? cachedData.searchPathList : ["/"];
-    spList.forEach(function (rawSp) {
-      let sp = String(rawSp || "/").trim() || "/";
-      if (sp.length > 1) sp = sp.replace(/\/+$/, "");
-      const prefix = sp === "/" ? "/" : sp + "/";
+    if (treeMode) {
+      // 目录树模式：每一层文件夹都成为歌单，标题带 1 / 1.1 / 1.1.2 编号
+      const treeSheets = buildTreeSheets(spList, cachedData.cacheFileList);
+      treeSheets.forEach(function (s) {
+        sheetMap.set(s.id, { id: s.id, platform: "WebDAV(Tag)", title: s.title, artist: "WebDAV(Tag)", __order: s.order });
+      });
+    } else {
+      // 平铺模式：只列“直接包含音频”的文件夹 + 第一层聚合
       (cachedData.cacheFileList || []).forEach(function (file) {
         if (!file.filename) return;
-        if (file.filename.indexOf(prefix) !== 0) return;
-        const rest = file.filename.slice(prefix.length);
-        if (rest.indexOf("/") === -1) return;
-        const seg = rest.split("/")[0];
-        if (!seg) return;
-        const folderPath = sp === "/" ? "/" + seg : sp + "/" + seg;
+        const parts = file.filename.split("/");
+        parts.pop();
+        const folderPath = parts.join("/") || "/";
+        const folderName = parts[parts.length - 1] || "根目录";
         if (!sheetMap.has(folderPath)) {
-          sheetMap.set(folderPath, { id: folderPath, platform: "WebDAV(Tag)", title: seg, artist: "WebDAV(Tag)" });
+          sheetMap.set(folderPath, { id: folderPath, platform: "WebDAV(Tag)", title: folderName, artist: "WebDAV(Tag)" });
         }
       });
-    });
+      spList.forEach(function (rawSp) {
+        let sp = String(rawSp || "/").trim() || "/";
+        if (sp.length > 1) sp = sp.replace(/\/+$/, "");
+        const prefix = sp === "/" ? "/" : sp + "/";
+        (cachedData.cacheFileList || []).forEach(function (file) {
+          if (!file.filename) return;
+          if (file.filename.indexOf(prefix) !== 0) return;
+          const rest = file.filename.slice(prefix.length);
+          if (rest.indexOf("/") === -1) return;
+          const seg = rest.split("/")[0];
+          if (!seg) return;
+          const folderPath = sp === "/" ? "/" + seg : sp + "/" + seg;
+          if (!sheetMap.has(folderPath)) {
+            sheetMap.set(folderPath, { id: folderPath, platform: "WebDAV(Tag)", title: seg, artist: "WebDAV(Tag)" });
+          }
+        });
+      });
+    }
 
-    const allSheets = Array.from(sheetMap.values());
+    let allSheets = Array.from(sheetMap.values());
+    if (treeMode) {
+      allSheets.sort(function (a, b) { return a.__order - b.__order; });
+      allSheets.forEach(function (s) { delete s.__order; });
+    }
     const filteredSheets = searchTerm
       ? allSheets.filter(function (sheet) { return (sheet.title + " " + sheet.id).toLowerCase().indexOf(searchTerm) !== -1; })
       : allSheets;
@@ -1130,9 +1185,10 @@ module.exports = {
     { key: "searchPath", name: "存放歌曲的路径", hint: "多个路径用逗号分隔，例如: /Music,/Audio" },
     { key: "globalOffset", name: "全局歌词偏移(ms)", hint: "例如: 500(提前半秒) 或 -500(推迟半秒)，默认为 0" },
     { key: "sortOrder", name: "排序方式", hint: "默认 mtime-desc(修改时间新→旧)；可选 mtime-asc / name / name-desc / path(服务器顺序)" },
-    { key: "playlistRecursive", name: "歌单递归包含子目录", hint: "1=点开歌单包含其所有子目录歌曲(默认)；0=只列该文件夹直属歌曲" }
+    { key: "playlistRecursive", name: "歌单递归包含子目录", hint: "1=点开歌单包含其所有子目录歌曲(默认)；0=只列该文件夹直属歌曲" },
+    { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" }
   ],
-  version: "0.4.8",
+  version: "0.4.9",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
