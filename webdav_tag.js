@@ -1113,13 +1113,18 @@ function shuffleArray(arr) {
   return arr;
 }
 
-// 排行榜：提供 全部歌曲 / 最近添加 / 随机100 / 各路径 入口
+// 伴奏 / 纯音乐 / inst 判定（随机播放时排除）
+const INST_RE = /(伴奏|纯音乐|无人声|伴唱|instrumental|off\s*vocal|karaoke|カラオケ|インスト)|(^|[^a-z])inst([^a-z]|$)/i;
+function isInstrumental(name) {
+  return INST_RE.test(String(name || ""));
+}
+
+// 排行榜：提供 全部歌曲 / 随机100 / 各路径 入口
 async function getTopLists() {
   getClient();
   const spList = cachedData.searchPathList && cachedData.searchPathList.length ? cachedData.searchPathList : ["/"];
   const data = [
     { id: "@all", title: "全部歌曲", mode: "all", artist: "WebDAV(Tag)" },
-    { id: "@recent", title: "最近添加", mode: "recent", artist: "WebDAV(Tag)" },
     { id: "@random", title: "随机 100", mode: "random", artist: "WebDAV(Tag)" }
   ];
   spList.forEach(function (p) {
@@ -1154,7 +1159,10 @@ async function getTopListDetail(topListItem, page) {
   if (mode === "all" || mode === "recent" || mode === "random") {
     await ensureFileCache();
     if (mode === "random") {
-      const files = shuffleArray((cachedData.cacheFileList || []).slice());
+      const pool = (cachedData.cacheFileList || []).filter(function (f) {
+        return !isInstrumental(f.filename || f.basename);
+      });
+      const files = shuffleArray(pool.slice());
       const slice = files.slice(0, TOP_PAGE_SIZE).map(mapFileToMusicItem);
       return { musicList: slice, isEnd: true };
     }
@@ -1501,7 +1509,7 @@ module.exports = {
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
   ],
-  version: "0.7.0",
+  version: "0.7.1",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
