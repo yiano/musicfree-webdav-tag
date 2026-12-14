@@ -19,6 +19,8 @@
 "use strict";
 
 const { createClient, AuthType } = require("webdav");
+let axios = null;
+try { axios = require("axios"); } catch (e) { axios = null; }
 
 let cachedData = {
   client: null,
@@ -1050,21 +1052,47 @@ function getMediaSource(musicItem) {
   }
 }
 
+function toArrayBuffer(d) {
+  if (!d) return null;
+  if (d instanceof ArrayBuffer) return d;
+  if (typeof Buffer !== "undefined" && Buffer.isBuffer(d)) return d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength);
+  if (d && d.buffer && d.byteLength != null) return d.buffer.slice(d.byteOffset || 0, (d.byteOffset || 0) + d.byteLength);
+  return null;
+}
+
+// 取文件头部字节：优先 fetch（安卓），失败/不可用则用 axios（桌面 Node 环境更稳）
+async function httpGetHeadBuffer(url, headers) {
+  if (typeof fetch === "function") {
+    try {
+      const res = await fetch(url, { method: "GET", headers: headers });
+      if (res && (res.ok || res.status === 206) && typeof res.arrayBuffer === "function") {
+        const ab = await res.arrayBuffer();
+        if (ab && ab.byteLength) return ab;
+      }
+    } catch (e) {}
+  }
+  if (axios) {
+    try {
+      const resp = await axios.get(url, {
+        headers: headers,
+        responseType: "arraybuffer",
+        timeout: 8000,
+        validateStatus: function (st) { return st >= 200 && st < 300; }
+      });
+      return toArrayBuffer(resp.data);
+    } catch (e) {}
+  }
+  return null;
+}
+
 async function fetchMetaBuffer(client, fullPath) {
   const userVars = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
   const auth = "Basic " + toBase64(userVars.username + ":" + userVars.password);
   const downloadUrl = client.getFileDownloadLink(fullPath);
-  const res = await fetch(downloadUrl, {
-    method: "GET",
-    headers: {
-      "Authorization": auth,
-      "Range": "bytes=0-" + RANGE_BYTES
-    }
+  return await httpGetHeadBuffer(downloadUrl, {
+    "Authorization": auth,
+    "Range": "bytes=0-" + RANGE_BYTES
   });
-  if (res.ok || res.status === 206) {
-    return await res.arrayBuffer();
-  }
-  return null;
 }
 
 async function getMusicInfo(musicItem) {
@@ -1249,7 +1277,7 @@ module.exports = {
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "structuredLyric", name: "返回逐字结构(lines)", hint: "1=有逐字数据时返回结构化 lines(默认)；0=只返回行级歌词 rawLrc，用于个别机型显示异常时排查" }
   ],
-  version: "0.5.3",
+  version: "0.5.4",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
