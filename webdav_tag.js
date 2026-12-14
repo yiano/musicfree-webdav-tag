@@ -1067,7 +1067,7 @@ async function search(query, page, type) {
 
     const allSheets = Array.from(sheetMap.values());
     const filteredSheets = searchTerm
-      ? allSheets.filter(function (sheet) { return sheet.title.toLowerCase().indexOf(searchTerm) !== -1; })
+      ? allSheets.filter(function (sheet) { return (sheet.title + " " + sheet.id).toLowerCase().indexOf(searchTerm) !== -1; })
       : allSheets;
 
     return { isEnd: true, data: filteredSheets };
@@ -1109,7 +1109,7 @@ module.exports = {
     { key: "globalOffset", name: "全局歌词偏移(ms)", hint: "例如: 500(提前半秒) 或 -500(推迟半秒)，默认为 0" },
     { key: "sortOrder", name: "排序方式", hint: "默认 mtime-desc(修改时间新→旧)；可选 mtime-asc / name / name-desc / path(服务器顺序)" }
   ],
-  version: "0.4.6",
+  version: "0.4.7",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
