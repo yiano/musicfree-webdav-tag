@@ -381,6 +381,14 @@ function textScore(text) {
   return 2;
 }
 
+// 判断是否像罗马音/拼音行（LDDC 写出的罗马音是小写字母+空格/连字符/撇号）
+function isLikelyRomaji(t) {
+  const x = (t || "").trim();
+  if (!x) return false;
+  if (!/[a-z]/.test(x)) return false;
+  return /^[a-z][a-z\s'’\-]*$/.test(x);
+}
+
 // 增强型 LRC：文字在标签之后，如 <00:01.00>你<00:01.50>好
 function parseEnhancedWords(content, lineStartMs) {
   const re = /<(\d{1,3}):(\d{1,2}(?:\.\d+)?)>/g;
@@ -675,6 +683,23 @@ function processLyric(raw, userOffsetSetting) {
     }
   }
 
+  // LDDC 会把罗马音行的时间写成「上一句的结束时间」，这里按文件顺序把它归位到同一句的起始时间
+  let hasKanaAny = false;
+  for (let i = 0; i < records.length; i++) {
+    if (RE_KANA.test(records[i].text)) { hasKanaAny = true; break; }
+  }
+  if (hasKanaAny) {
+    let lastStart = null;
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      if (isLikelyRomaji(r.text)) {
+        if (lastStart != null) r.adj = lastStart;
+        continue;
+      }
+      lastStart = r.adj;
+    }
+  }
+
   records.sort(function (a, b) { return a.adj - b.adj; });
   records = reconstructVerticalLines(records);
 
@@ -712,7 +737,7 @@ function processLyric(raw, userOffsetSetting) {
       for (let k = 0; k < uniq.length; k++) {
         if (k === best) continue;
         // 原文为日/中/韩时，同句的纯拉丁行当作罗马音/拼音
-        if (origScore >= 3 && textScore(uniq[k].text) === 1) romArr.push(uniq[k].text);
+        if (origScore >= 3 && isLikelyRomaji(uniq[k].text)) romArr.push(uniq[k].text);
         else transArr.push(uniq[k].text);
       }
       entries.push({ orig: uniq[best], trans: transArr.join(" "), rom: romArr.join(" ") });
@@ -1308,7 +1333,7 @@ module.exports = {
     { key: "structuredLyric", name: "返回逐字结构(lines)", hint: "1=有逐字数据时返回结构化 lines(默认)；0=只返回行级歌词 rawLrc，用于个别机型显示异常时排查" },
     { key: "debug", name: "调试(专辑栏显示取词错误)", hint: "1=在专辑栏末尾显示 DBG:... 便于排查取不到歌词的原因；默认关闭" }
   ],
-  version: "0.5.5",
+  version: "0.5.6",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
