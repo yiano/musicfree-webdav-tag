@@ -169,6 +169,19 @@ function parseEmbeddedMetadata(arrayBuffer) {
     const bytes = new Uint8Array(arrayBuffer);
     const view = new DataView(arrayBuffer);
 
+    // 兼容「ID3v2 头 + FLAC」这种不规范文件：定位真正的 fLaC 起始位置
+    let flacPos = -1;
+    if (bytes.length >= 4 && bytes[0] === 0x66 && bytes[1] === 0x4C && bytes[2] === 0x61 && bytes[3] === 0x43) {
+      flacPos = 0;
+    } else if (bytes.length >= 14 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+      const tagSize = ((bytes[6] & 0x7F) << 21) | ((bytes[7] & 0x7F) << 14) | ((bytes[8] & 0x7F) << 7) | (bytes[9] & 0x7F);
+      let pos = 10 + tagSize;
+      if (bytes[5] & 0x10) pos += 10;
+      if (pos + 4 <= bytes.length && bytes[pos] === 0x66 && bytes[pos + 1] === 0x4C && bytes[pos + 2] === 0x61 && bytes[pos + 3] === 0x43) {
+        flacPos = pos;
+      }
+    }
+
     function findFromComments(comments) {
       for (let c of comments) {
         if (/^(lyrics|unsyncedlyrics|lyric)=/i.test(c) && !result.lyric) {
@@ -180,8 +193,8 @@ function parseEmbeddedMetadata(arrayBuffer) {
       }
     }
 
-    if (bytes[0] === 0x66 && bytes[1] === 0x4C && bytes[2] === 0x61 && bytes[3] === 0x43) {
-      let offset = 4;
+    if (flacPos >= 0) {
+      let offset = flacPos + 4;
       while (offset + 4 <= bytes.length) {
         const isLast = (bytes[offset] & 0x80) !== 0;
         const type = bytes[offset] & 0x7F;
@@ -1219,7 +1232,7 @@ module.exports = {
     { key: "playlistRecursive", name: "歌单递归包含子目录", hint: "仅作用【歌单】tab：1=点开包含所有子目录歌曲(默认)；0=只列直属歌曲。【专辑】tab 始终只列直属歌曲" },
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" }
   ],
-  version: "0.5.0",
+  version: "0.5.1",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
