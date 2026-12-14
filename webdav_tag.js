@@ -688,7 +688,7 @@ function processLyric(raw, userOffsetSetting) {
     }
   }
 
-  const entries = []; // { orig, trans }
+  const entries = []; // { orig, trans, rom }
   for (let gi = 0; gi < groups.length; gi++) {
     const g = groups[gi];
     const uniq = [];
@@ -697,27 +697,34 @@ function processLyric(raw, userOffsetSetting) {
       if (!seen[g[k].text]) { seen[g[k].text] = 1; uniq.push(g[k]); }
     }
     if (uniq.length === 1) {
-      entries.push({ orig: uniq[0], trans: "" });
+      entries.push({ orig: uniq[0], trans: "", rom: "" });
     } else {
       let best = 0;
       for (let k = 1; k < uniq.length; k++) {
         if (textScore(uniq[k].text) > textScore(uniq[best].text)) best = k;
       }
+      const origScore = textScore(uniq[best].text);
       const transArr = [];
+      const romArr = [];
       for (let k = 0; k < uniq.length; k++) {
-        if (k !== best) transArr.push(uniq[k].text);
+        if (k === best) continue;
+        // 原文为日/中/韩时，同句的纯拉丁行当作罗马音/拼音
+        if (origScore >= 3 && textScore(uniq[k].text) === 1) romArr.push(uniq[k].text);
+        else transArr.push(uniq[k].text);
       }
-      entries.push({ orig: uniq[best], trans: transArr.join(" ") });
+      entries.push({ orig: uniq[best], trans: transArr.join(" "), rom: romArr.join(" ") });
     }
   }
 
   const rawLines = [];
   const transLines = [];
+  const romLines = [];
   let hasWord = false;
   for (let i = 0; i < entries.length; i++) {
     const o = entries[i].orig;
     rawLines.push(msToLrcTag(o.adj) + o.text);
     if (entries[i].trans) transLines.push(msToLrcTag(o.adj) + entries[i].trans);
+    if (entries[i].rom) romLines.push(msToLrcTag(o.adj) + entries[i].rom);
     if (o.words && o.words.length) hasWord = true;
   }
 
@@ -735,6 +742,7 @@ function processLyric(raw, userOffsetSetting) {
         item.original = o.text;
       }
       if (entries[i].trans) item.translation = entries[i].trans;
+      if (entries[i].rom) item.romanization = entries[i].rom;
       lines.push(item);
     }
   }
@@ -742,6 +750,7 @@ function processLyric(raw, userOffsetSetting) {
   return {
     rawLrc: rawLines.join("\n"),
     translation: transLines.join("\n"),
+    romanization: romLines.join("\n"),
     lines: lines
   };
 }
@@ -1240,7 +1249,7 @@ module.exports = {
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "structuredLyric", name: "返回逐字结构(lines)", hint: "1=有逐字数据时返回结构化 lines(默认)；0=只返回行级歌词 rawLrc，用于个别机型显示异常时排查" }
   ],
-  version: "0.5.2",
+  version: "0.5.3",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
