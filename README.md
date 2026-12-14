@@ -91,6 +91,7 @@ https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/subscription.j
 - 不读取封面；
 - 歌曲「时长」列不显示（需要逐首读取音频头计算，会让列表明显变慢，故未实现）；
 - 取标签请求双通道：安卓用 fetch、桌面/失败时回退 axios；文件名含空格/非 ASCII 时自动 URL 编码重试；
+- 若服务器不支持 Range（返回 200 全文件），会流式只读前 ~1MB 并立即取消，避免下载整首导致取词超时（9s 超时兜底）；
 - 兼容「ID3v2 头 + FLAC」这类不规范容器（歌词在 FLAC 的 Vorbis Comment 里也能读到）；
 - 主要在安卓端实测，桌面端未充分验证；
 - 播放前会拉取文件头部 1MB 用于解析标签，超大曲库或超大内嵌封面会稍慢；
