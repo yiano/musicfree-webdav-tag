@@ -971,6 +971,70 @@ function mapFileToMusicItem(file) {
   };
 }
 
+// ---------- 搜索匹配（别名 + 多关键词 + 忽略全半角/括号） ----------
+function normSearchText(s) {
+  if (s == null) return "";
+  let t = String(s).toLowerCase();
+  t = t.replace(/[\uFF01-\uFF5E]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) - 0xFEE0); });
+  t = t.replace(/\u3000/g, " ");
+  return t;
+}
+function stripSearchBrackets(s) {
+  return normSearchText(s)
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/（[^）]*）/g, " ")
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/【[^】]*】/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+function buildSearchMatcher(query) {
+  const q = stripSearchBrackets(query);
+  if (!q) return function () { return true; };
+  const uv = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
+  const aliasRaw = String((uv && uv.searchAliases) || "");
+  const groups = [];
+  aliasRaw.split(/[;\n]+/).forEach(function (part) {
+    part = part.trim();
+    if (!part) return;
+    const eq = part.split(/[=＝]/);
+    let members;
+    if (eq.length >= 2) {
+      members = [eq[0]].concat(eq.slice(1).join("=").split(/[|,，、\/]/));
+    } else {
+      members = part.split(/[|,，、\/]/);
+    }
+    members = members.map(function (m) { return stripSearchBrackets(m); }).filter(Boolean);
+    if (members.length >= 2) groups.push(members);
+  });
+  const tokens = q.split(/\s+/).filter(Boolean);
+  function expand(token) {
+    const set = {};
+    set[token] = 1;
+    for (let gi = 0; gi < groups.length; gi++) {
+      const g = groups[gi];
+      let hit = false;
+      for (let k = 0; k < g.length; k++) {
+        if (g[k].indexOf(token) !== -1 || token.indexOf(g[k]) !== -1) { hit = true; break; }
+      }
+      if (hit) { for (let k = 0; k < g.length; k++) set[g[k]] = 1; }
+    }
+    return Object.keys(set);
+  }
+  return function (text) {
+    const hay = normSearchText(text);
+    for (let ti = 0; ti < tokens.length; ti++) {
+      const syns = expand(tokens[ti]);
+      let ok = false;
+      for (let si = 0; si < syns.length; si++) {
+        if (hay.indexOf(syns[si]) !== -1) { ok = true; break; }
+      }
+      if (!ok) return false;
+    }
+    return true;
+  };
+}
+
 async function searchMusic(query) {
   const client = getClient();
   if (!client) return { isEnd: true, data: [] };
@@ -1014,12 +1078,9 @@ async function searchMusic(query) {
     };
   }
 
-  const searchTerm = query.toLowerCase();
+  const match = buildSearchMatcher(query);
   const filteredFiles = (cachedData.cacheFileList || [])
-    .filter(function (file) {
-      if (!file.filename) return false;
-      return file.filename.toLowerCase().indexOf(searchTerm) !== -1;
-    })
+    .filter(function (file) { return file.filename && match(file.filename); })
     .map(mapFileToMusicItem);
 
   return { isEnd: true, data: filteredFiles };
@@ -1054,12 +1115,10 @@ async function getTopListDetail(topListItem) {
   return { musicList: await getFolderSongs(topListItem.id, true) };
 }
 
-// 歌单：默认递归包含子目录（playlistRecursive 控制）
+// 歌单：递归包含子目录
 async function getPlaylistInfo(playlistItem) {
   if (!playlistItem || !playlistItem.id) return { musicList: [] };
-  const uv = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
-  const recursive = String((uv && uv.playlistRecursive) || "1") !== "0";
-  return { musicList: await getFolderSongs(playlistItem.id, recursive) };
+  return { musicList: await getFolderSongs(playlistItem.id, true) };
 }
 
 // 专辑：只列该文件夹直属歌曲（不含子目录）
@@ -1154,6 +1213,50 @@ async function fetchMetaBuffer(client, fullPath) {
   });
 }
 
+async function httpGetText(url, headers) {
+  const enc = normalizeUrl(url);
+  const candidates = [];
+  if (enc && enc !== url) candidates.push(enc);
+  candidates.push(url);
+  for (let ci = 0; ci < candidates.length; ci++) {
+    const u = candidates[ci];
+    if (typeof fetch === "function") {
+      try {
+        const res = await fetch(u, { method: "GET", headers: headers });
+        if (res && (res.ok || res.status === 206) && typeof res.text === "function") {
+          const txt = await res.text();
+          if (txt) return txt;
+        }
+      } catch (e) {}
+    }
+    if (axios) {
+      try {
+        const resp = await axios.get(u, { headers: headers, responseType: "text", timeout: 8000, validateStatus: function (st) { return st >= 200 && st < 300; } });
+        if (typeof resp.data === "string") return resp.data;
+      } catch (e) {}
+    }
+  }
+  return null;
+}
+
+// 同目录同名 .lrc 旁挂歌词（内嵌标签没有时才用）
+async function fetchSidecarLrc(client, fullPath) {
+  const slash = fullPath.lastIndexOf("/");
+  const dot = fullPath.lastIndexOf(".");
+  const base = (dot > slash) ? fullPath.slice(0, dot) : fullPath;
+  const uv = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
+  const auth = "Basic " + toBase64(uv.username + ":" + uv.password);
+  const candidates = [base + ".lrc", base + ".LRC"];
+  for (let i = 0; i < candidates.length; i++) {
+    try {
+      const url = client.getFileDownloadLink(candidates[i]);
+      const txt = await httpGetText(url, { "Authorization": auth });
+      if (txt && txt.trim()) return txt;
+    } catch (e) {}
+  }
+  return null;
+}
+
 async function getMusicInfo(musicItem) {
   if (!musicItem || !musicItem.id) return null;
 
@@ -1173,20 +1276,15 @@ async function getMusicInfo(musicItem) {
       const parsed = parseEmbeddedMetadata(buffer);
       if (parsed.album) meta.album = parsed.album;
       if (parsed.lyric) {
-        const r0 = processLyric(parsed.lyric, globalOffset);
-        if (String(userVars.structuredLyric) === "0") delete r0.lines;
-        cachedData.lyric[fullPath] = r0;
+        cachedData.lyric[fullPath] = processLyric(parsed.lyric, globalOffset);
       }
     }
   } catch (e) {}
 
   cachedData.fileMetaMap[fullPath] = meta;
 
-  let albumStr = buildAlbumString(meta.ext, meta.size, meta.album);
-  if (String(userVars.debug) === "1") albumStr += " | DBG:" + (lastHttpError || "ok");
-
   return Object.assign({}, musicItem, {
-    album: albumStr
+    album: buildAlbumString(meta.ext, meta.size, meta.album)
   });
 }
 
@@ -1204,6 +1302,8 @@ async function getLyric(musicItem) {
   const userVars = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
   const globalOffset = userVars.globalOffset || 0;
 
+  let lyricText = null;
+
   try {
     const buffer = await fetchMetaBuffer(client, fullPath);
     if (buffer) {
@@ -1212,21 +1312,26 @@ async function getLyric(musicItem) {
         if (!cachedData.fileMetaMap[fullPath]) cachedData.fileMetaMap[fullPath] = {};
         cachedData.fileMetaMap[fullPath].album = parsed.album;
       }
-      if (parsed.lyric) {
-        const result = processLyric(parsed.lyric, globalOffset);
-        if (String(userVars.structuredLyric) === "0") delete result.lines;
-        cachedData.lyric[fullPath] = result;
-        return result;
-      }
+      if (parsed.lyric) lyricText = parsed.lyric;
     }
   } catch (err) {}
+
+  // 内嵌标签没有歌词时，尝试同目录同名 .lrc 旁挂文件
+  if (!lyricText) {
+    try { lyricText = await fetchSidecarLrc(client, fullPath); } catch (e) {}
+  }
+
+  if (lyricText) {
+    const result = processLyric(lyricText, globalOffset);
+    cachedData.lyric[fullPath] = result;
+    return result;
+  }
 
   return { rawLrc: "" };
 }
 
 async function searchPlaylists(query) {
   await searchMusic("");
-  const searchTerm = query ? query.toLowerCase() : "";
   const uv = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
   const treeMode = String((uv && uv.playlistTree) || "1") !== "0";
   const spList = cachedData.searchPathList && cachedData.searchPathList.length ? cachedData.searchPathList : ["/"];
@@ -1272,16 +1377,14 @@ async function searchPlaylists(query) {
     allSheets.sort(function (a, b) { return a.__order - b.__order; });
     allSheets.forEach(function (x) { delete x.__order; });
   }
-  const filteredSheets = searchTerm
-    ? allSheets.filter(function (sheet) { return (sheet.title + " " + sheet.id).toLowerCase().indexOf(searchTerm) !== -1; })
-    : allSheets;
+  const match = buildSearchMatcher(query);
+  const filteredSheets = allSheets.filter(function (sheet) { return match(sheet.title + " " + sheet.id); });
   return { isEnd: true, data: filteredSheets };
 }
 
 // 专辑：只列“直接包含音频文件”的文件夹（不含子目录、不列中间层容器）
 async function searchAlbums(query) {
   await searchMusic("");
-  const searchTerm = query ? query.toLowerCase() : "";
   const folderMap = new Map();
   (cachedData.cacheFileList || []).forEach(function (file) {
     if (!file.filename) return;
@@ -1295,9 +1398,8 @@ async function searchAlbums(query) {
   });
   let arr = Array.from(folderMap.values());
   arr.sort(function (a, b) { return naturalCompare(a.title, b.title); });
-  const filtered = searchTerm
-    ? arr.filter(function (x) { return (x.title + " " + x.id).toLowerCase().indexOf(searchTerm) !== -1; })
-    : arr;
+  const match = buildSearchMatcher(query);
+  const filtered = arr.filter(function (x) { return match(x.title + " " + x.id); });
   return { isEnd: true, data: filtered };
 }
 
@@ -1335,12 +1437,10 @@ module.exports = {
     { key: "searchPath", name: "存放歌曲的路径", hint: "多个路径用逗号分隔，例如: /Music,/Audio" },
     { key: "globalOffset", name: "全局歌词偏移(ms)", hint: "例如: 500(提前半秒) 或 -500(推迟半秒)，默认为 0" },
     { key: "sortOrder", name: "排序方式", hint: "默认 mtime-desc(修改时间新→旧)；可选 mtime-asc / name / name-desc / path(服务器顺序)" },
-    { key: "playlistRecursive", name: "歌单递归包含子目录", hint: "仅作用【歌单】tab：1=点开包含所有子目录歌曲(默认)；0=只列直属歌曲。【专辑】tab 始终只列直属歌曲" },
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
-    { key: "structuredLyric", name: "返回逐字结构(lines)", hint: "1=有逐字数据时返回结构化 lines(默认)；0=只返回行级歌词 rawLrc，用于个别机型显示异常时排查" },
-    { key: "debug", name: "调试(专辑栏显示取词错误)", hint: "1=在专辑栏末尾显示 DBG:... 便于排查取不到歌词的原因；默认关闭" }
+    { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
   ],
-  version: "0.5.8",
+  version: "0.6.0",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
