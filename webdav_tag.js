@@ -801,6 +801,51 @@ async function getAudioFilesFromDirectory(client, path, recursive) {
   }
 }
 
+// ---------- 排序 ----------
+function getSortMode() {
+  const v = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
+  return String((v && v.sortOrder) || "").trim() || "mtime-desc";
+}
+function fileTimeMs(file) {
+  const raw = file && (file.lastmod || file.mtime || file.modified || file.lastModified);
+  if (!raw) return 0;
+  if (typeof raw === "number") return raw;
+  const t = Date.parse(raw);
+  return isNaN(t) ? 0 : t;
+}
+function naturalCompare(a, b) {
+  const re = /(\d+)|(\D+)/g;
+  const ax = String(a).match(re) || [];
+  const bx = String(b).match(re) || [];
+  const n = Math.min(ax.length, bx.length);
+  for (let i = 0; i < n; i++) {
+    const ca = ax[i], cb = bx[i];
+    const na = parseInt(ca, 10), nb = parseInt(cb, 10);
+    if (!isNaN(na) && !isNaN(nb)) {
+      if (na !== nb) return na - nb;
+    } else {
+      const c = ca.localeCompare(cb);
+      if (c !== 0) return c;
+    }
+  }
+  return ax.length - bx.length;
+}
+function sortFiles(files, mode) {
+  const arr = (files || []).slice();
+  const m = String(mode || "").toLowerCase();
+  if (!m || m === "path" || m === "server") return arr;
+  const byName = function (f) { return (f && (f.basename || (f.filename || "").split("/").pop())) || ""; };
+  if (m.indexOf("name") === 0) {
+    arr.sort(function (a, b) { return naturalCompare(byName(a), byName(b)); });
+    if (m.indexOf("desc") !== -1) arr.reverse();
+  } else {
+    // mtime：默认新→旧
+    arr.sort(function (a, b) { return fileTimeMs(b) - fileTimeMs(a); });
+    if (m.indexOf("asc") !== -1) arr.reverse();
+  }
+  return arr;
+}
+
 function buildAlbumString(ext, size, parsedAlbum) {
   const parts = [ext || "AUDIO", formatFileSize(size)];
   if (parsedAlbum && parsedAlbum.trim()) parts.push(parsedAlbum.trim());
@@ -856,6 +901,8 @@ async function searchMusic(query) {
     }
   }
 
+  cachedData.cacheFileList = sortFiles(cachedData.cacheFileList || [], getSortMode());
+
   if (!query || query.trim() === "") {
     return {
       isEnd: true,
@@ -891,7 +938,7 @@ async function getTopListDetail(topListItem) {
   if (!client || !topListItem || !topListItem.id) return { musicList: [] };
 
   try {
-    const fileItems = await getAudioFilesFromDirectory(client, topListItem.id, false);
+    const fileItems = sortFiles(await getAudioFilesFromDirectory(client, topListItem.id, false), getSortMode());
     return { musicList: fileItems.map(mapFileToMusicItem) };
   } catch (error) {
     return { musicList: [] };
@@ -1059,9 +1106,10 @@ module.exports = {
     { key: "username", name: "用户名" },
     { key: "password", name: "密码", type: "password" },
     { key: "searchPath", name: "存放歌曲的路径", hint: "多个路径用逗号分隔，例如: /Music,/Audio" },
-    { key: "globalOffset", name: "全局歌词偏移(ms)", hint: "例如: 500(提前半秒) 或 -500(推迟半秒)，默认为 0" }
+    { key: "globalOffset", name: "全局歌词偏移(ms)", hint: "例如: 500(提前半秒) 或 -500(推迟半秒)，默认为 0" },
+    { key: "sortOrder", name: "排序方式", hint: "默认 mtime-desc(修改时间新→旧)；可选 mtime-asc / name / name-desc / path(服务器顺序)" }
   ],
-  version: "0.4.5",
+  version: "0.4.6",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
