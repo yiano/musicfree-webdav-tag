@@ -73,6 +73,7 @@ https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/subscription.j
 
 - 歌词/专辑完全来自文件内嵌标签，没打标签的歌就没有；
 - 不读取封面；
+- 兼容「ID3v2 头 + FLAC」这类不规范容器（歌词在 FLAC 的 Vorbis Comment 里也能读到）；
 - 主要在安卓端实测，桌面端未充分验证；
 - 播放前会拉取文件头部 1MB 用于解析标签，超大曲库或超大内嵌封面会稍慢；
 - 文件列表缓存 1 小时，歌曲增删后请稍候或重启插件；
