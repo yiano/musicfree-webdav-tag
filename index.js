@@ -1062,7 +1062,7 @@ module.exports = {
     { key: "globalOffset", name: "全局歌词偏移(ms)", hint: "例如: 500(提前半秒) 或 -500(推迟半秒)，默认为 0" }
   ],
   version: "0.4.4",
-  // srcUrl: "https://raw.githubusercontent.com/<你的用户名>/musicfree-webdav-tag/main/index.js",
+  srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/index.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
   search: search,
