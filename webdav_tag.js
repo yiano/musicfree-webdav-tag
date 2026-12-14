@@ -21,6 +21,7 @@
 const { createClient, AuthType } = require("webdav");
 let axios = null;
 try { axios = require("axios"); } catch (e) { axios = null; }
+let lastHttpError = "";
 
 let cachedData = {
   client: null,
@@ -1060,27 +1061,53 @@ function toArrayBuffer(d) {
   return null;
 }
 
-// 取文件头部字节：优先 fetch（安卓），失败/不可用则用 axios（桌面 Node 环境更稳）
-async function httpGetHeadBuffer(url, headers) {
-  if (typeof fetch === "function") {
-    try {
-      const res = await fetch(url, { method: "GET", headers: headers });
-      if (res && (res.ok || res.status === 206) && typeof res.arrayBuffer === "function") {
-        const ab = await res.arrayBuffer();
-        if (ab && ab.byteLength) return ab;
-      }
-    } catch (e) {}
+function normalizeUrl(u) {
+  try { return new URL(u).toString(); } catch (e) {
+    try { return encodeURI(u); } catch (e2) { return u; }
   }
-  if (axios) {
-    try {
-      const resp = await axios.get(url, {
-        headers: headers,
-        responseType: "arraybuffer",
-        timeout: 8000,
-        validateStatus: function (st) { return st >= 200 && st < 300; }
-      });
-      return toArrayBuffer(resp.data);
-    } catch (e) {}
+}
+
+// 取文件头部字节：fetch 优先，失败/不可用则 axios；并对非 ASCII/含空格的 URL 自动编码重试
+async function httpGetHeadBuffer(url, headers) {
+  lastHttpError = "";
+  const enc = normalizeUrl(url);
+  const candidates = [];
+  if (enc && enc !== url) candidates.push(enc);
+  candidates.push(url);
+
+  for (let ci = 0; ci < candidates.length; ci++) {
+    const u = candidates[ci];
+    if (typeof fetch === "function") {
+      try {
+        const res = await fetch(u, { method: "GET", headers: headers });
+        if (res && (res.ok || res.status === 206) && typeof res.arrayBuffer === "function") {
+          const ab = await res.arrayBuffer();
+          if (ab && ab.byteLength) return ab;
+          lastHttpError += ";fetch-empty";
+        } else {
+          lastHttpError += ";fetch-status:" + (res && res.status);
+        }
+      } catch (e) {
+        lastHttpError += ";fetch:" + (e && e.message);
+      }
+    } else {
+      lastHttpError += ";no-fetch";
+    }
+    if (axios) {
+      try {
+        const resp = await axios.get(u, {
+          headers: headers,
+          responseType: "arraybuffer",
+          timeout: 8000,
+          validateStatus: function (st) { return st >= 200 && st < 300; }
+        });
+        const ab = toArrayBuffer(resp.data);
+        if (ab && ab.byteLength) return ab;
+        lastHttpError += ";axios-empty";
+      } catch (e) {
+        lastHttpError += ";axios:" + ((e && e.response && e.response.status) || (e && e.message));
+      }
+    }
   }
   return null;
 }
@@ -1123,8 +1150,11 @@ async function getMusicInfo(musicItem) {
 
   cachedData.fileMetaMap[fullPath] = meta;
 
+  let albumStr = buildAlbumString(meta.ext, meta.size, meta.album);
+  if (String(userVars.debug) === "1") albumStr += " | DBG:" + (lastHttpError || "ok");
+
   return Object.assign({}, musicItem, {
-    album: buildAlbumString(meta.ext, meta.size, meta.album)
+    album: albumStr
   });
 }
 
@@ -1275,9 +1305,10 @@ module.exports = {
     { key: "sortOrder", name: "排序方式", hint: "默认 mtime-desc(修改时间新→旧)；可选 mtime-asc / name / name-desc / path(服务器顺序)" },
     { key: "playlistRecursive", name: "歌单递归包含子目录", hint: "仅作用【歌单】tab：1=点开包含所有子目录歌曲(默认)；0=只列直属歌曲。【专辑】tab 始终只列直属歌曲" },
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
-    { key: "structuredLyric", name: "返回逐字结构(lines)", hint: "1=有逐字数据时返回结构化 lines(默认)；0=只返回行级歌词 rawLrc，用于个别机型显示异常时排查" }
+    { key: "structuredLyric", name: "返回逐字结构(lines)", hint: "1=有逐字数据时返回结构化 lines(默认)；0=只返回行级歌词 rawLrc，用于个别机型显示异常时排查" },
+    { key: "debug", name: "调试(专辑栏显示取词错误)", hint: "1=在专辑栏末尾显示 DBG:... 便于排查取不到歌词的原因；默认关闭" }
   ],
-  version: "0.5.4",
+  version: "0.5.5",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
