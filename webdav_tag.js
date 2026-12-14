@@ -1274,6 +1274,37 @@ function normalizeUrl(u) {
   }
 }
 
+// 服务器不支持 Range（返回 200 全文件）时，流式只读前 limit 字节并取消，避免下载整首导致取词超时
+async function readCappedBody(res, limit) {
+  try {
+    if (!res || !res.body || typeof res.body.getReader !== "function") return null;
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    while (total < limit) {
+      const r = await reader.read();
+      if (!r || r.done) break;
+      const v = r.value;
+      if (!v || !v.byteLength) continue;
+      chunks.push(v);
+      total += v.byteLength;
+    }
+    try { reader.cancel(); } catch (e) {}
+    const size = Math.min(total, limit);
+    const out = new Uint8Array(size);
+    let off = 0;
+    for (let i = 0; i < chunks.length && off < size; i++) {
+      const c = chunks[i];
+      const take = Math.min(c.byteLength, size - off);
+      out.set(c.subarray(0, take), off);
+      off += take;
+    }
+    return out.buffer;
+  } catch (e) {
+    return null;
+  }
+}
+
 // 取文件头部字节：fetch 优先，失败/不可用则 axios；并对非 ASCII/含空格的 URL 自动编码重试
 async function httpGetHeadBuffer(url, headers) {
   lastHttpError = "";
@@ -1285,10 +1316,18 @@ async function httpGetHeadBuffer(url, headers) {
   for (let ci = 0; ci < candidates.length; ci++) {
     const u = candidates[ci];
     if (typeof fetch === "function") {
+      let ac = null;
+      let timer = null;
       try {
-        const res = await fetch(u, { method: "GET", headers: headers });
-        if (res && (res.ok || res.status === 206) && typeof res.arrayBuffer === "function") {
-          const ab = await res.arrayBuffer();
+        if (typeof AbortController !== "undefined") {
+          ac = new AbortController();
+          timer = setTimeout(function () { try { ac.abort(); } catch (e) {} }, 9000);
+        }
+        const res = await fetch(u, { method: "GET", headers: headers, signal: ac ? ac.signal : undefined });
+        if (res && (res.ok || res.status === 206)) {
+          let ab = null;
+          if (res.status !== 206) ab = await readCappedBody(res, RANGE_BYTES + 1);
+          if (!ab && typeof res.arrayBuffer === "function") ab = await res.arrayBuffer();
           if (ab && ab.byteLength) return ab;
           lastHttpError += ";fetch-empty";
         } else {
@@ -1296,6 +1335,8 @@ async function httpGetHeadBuffer(url, headers) {
         }
       } catch (e) {
         lastHttpError += ";fetch:" + (e && e.message);
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     } else {
       lastHttpError += ";no-fetch";
@@ -1640,7 +1681,7 @@ module.exports = {
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
   ],
-  version: "0.8.5",
+  version: "0.8.6",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album", "artist"],
 
