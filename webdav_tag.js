@@ -1035,6 +1035,25 @@ function buildSearchMatcher(query) {
   };
 }
 
+// 统一过滤：未配置别名时用最朴素的子串匹配（与旧版行为一致，最稳）；配了别名/多词才走增强匹配
+function filterByQuery(list, query, getText) {
+  const q = String(query == null ? "" : query).trim();
+  if (!q) return list;
+  const uv = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
+  const aliasRaw = String((uv && uv.searchAliases) || "").trim();
+  if (!aliasRaw) {
+    const low = q.toLowerCase();
+    return list.filter(function (x) { return String(getText(x)).toLowerCase().indexOf(low) !== -1; });
+  }
+  try {
+    const match = buildSearchMatcher(q);
+    return list.filter(function (x) { return match(getText(x)); });
+  } catch (e) {
+    const low = q.toLowerCase();
+    return list.filter(function (x) { return String(getText(x)).toLowerCase().indexOf(low) !== -1; });
+  }
+}
+
 async function searchMusic(query) {
   const client = getClient();
   if (!client) return { isEnd: true, data: [] };
@@ -1078,9 +1097,7 @@ async function searchMusic(query) {
     };
   }
 
-  const match = buildSearchMatcher(query);
-  const filteredFiles = (cachedData.cacheFileList || [])
-    .filter(function (file) { return file.filename && match(file.filename); })
+  const filteredFiles = filterByQuery(cachedData.cacheFileList || [], query, function (file) { return file.filename || ""; })
     .map(mapFileToMusicItem);
 
   return { isEnd: true, data: filteredFiles };
@@ -1377,8 +1394,7 @@ async function searchPlaylists(query) {
     allSheets.sort(function (a, b) { return a.__order - b.__order; });
     allSheets.forEach(function (x) { delete x.__order; });
   }
-  const match = buildSearchMatcher(query);
-  const filteredSheets = allSheets.filter(function (sheet) { return match(sheet.title + " " + sheet.id); });
+  const filteredSheets = filterByQuery(allSheets, query, function (sheet) { return sheet.title + " " + sheet.id; });
   return { isEnd: true, data: filteredSheets };
 }
 
@@ -1398,8 +1414,7 @@ async function searchAlbums(query) {
   });
   let arr = Array.from(folderMap.values());
   arr.sort(function (a, b) { return naturalCompare(a.title, b.title); });
-  const match = buildSearchMatcher(query);
-  const filtered = arr.filter(function (x) { return match(x.title + " " + x.id); });
+  const filtered = filterByQuery(arr, query, function (x) { return x.title + " " + x.id; });
   return { isEnd: true, data: filtered };
 }
 
@@ -1440,7 +1455,7 @@ module.exports = {
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
   ],
-  version: "0.6.0",
+  version: "0.6.1",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
