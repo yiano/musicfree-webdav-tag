@@ -1076,7 +1076,11 @@ async function getMusicInfo(musicItem) {
     if (buffer) {
       const parsed = parseEmbeddedMetadata(buffer);
       if (parsed.album) meta.album = parsed.album;
-      if (parsed.lyric) cachedData.lyric[fullPath] = processLyric(parsed.lyric, globalOffset);
+      if (parsed.lyric) {
+        const r0 = processLyric(parsed.lyric, globalOffset);
+        if (String(userVars.structuredLyric) === "0") delete r0.lines;
+        cachedData.lyric[fullPath] = r0;
+      }
     }
   } catch (e) {}
 
@@ -1090,7 +1094,8 @@ async function getMusicInfo(musicItem) {
 async function getLyric(musicItem) {
   if (!musicItem || !musicItem.id) return { rawLrc: "" };
 
-  const fullPath = musicItem.id;
+  let fullPath = musicItem.id;
+  if (fullPath.indexOf("lyr1:") === 0) fullPath = fullPath.slice(5);
 
   if (cachedData.lyric[fullPath]) return cachedData.lyric[fullPath];
 
@@ -1110,6 +1115,7 @@ async function getLyric(musicItem) {
       }
       if (parsed.lyric) {
         const result = processLyric(parsed.lyric, globalOffset);
+        if (String(userVars.structuredLyric) === "0") delete result.lines;
         cachedData.lyric[fullPath] = result;
         return result;
       }
@@ -1209,7 +1215,8 @@ async function search(query, page, type) {
       const item = list[i];
       const lrcObj = await getLyric(item);
       if (lrcObj && lrcObj.rawLrc) {
-        lyricsList.push({ title: item.title, artist: item.artist, id: item.id, rawLrc: lrcObj.rawLrc, translation: lrcObj.translation || undefined });
+        // 用合成 id，避免与当前歌曲 id 完全相同而被 MusicFree 判定为“不能关联到自身”
+        lyricsList.push({ title: item.title, artist: item.artist, id: "lyr1:" + item.id, rawLrc: lrcObj.rawLrc, translation: lrcObj.translation || undefined });
       }
     }
     return { isEnd: true, data: lyricsList };
@@ -1230,9 +1237,10 @@ module.exports = {
     { key: "globalOffset", name: "全局歌词偏移(ms)", hint: "例如: 500(提前半秒) 或 -500(推迟半秒)，默认为 0" },
     { key: "sortOrder", name: "排序方式", hint: "默认 mtime-desc(修改时间新→旧)；可选 mtime-asc / name / name-desc / path(服务器顺序)" },
     { key: "playlistRecursive", name: "歌单递归包含子目录", hint: "仅作用【歌单】tab：1=点开包含所有子目录歌曲(默认)；0=只列直属歌曲。【专辑】tab 始终只列直属歌曲" },
-    { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" }
+    { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
+    { key: "structuredLyric", name: "返回逐字结构(lines)", hint: "1=有逐字数据时返回结构化 lines(默认)；0=只返回行级歌词 rawLrc，用于个别机型显示异常时排查" }
   ],
-  version: "0.5.1",
+  version: "0.5.2",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
