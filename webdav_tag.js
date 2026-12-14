@@ -655,7 +655,7 @@ function processLyric(raw, userOffsetSetting) {
   const offM = text.match(/\[offset\s*:\s*([+-]?\d+)\]/i);
   if (offM) baseOffset = parseInt(offM[1], 10) || 0;
   const user = parseInt(userOffsetSetting, 10) || 0;
-  const finalOffset = baseOffset - user; // 正数提前
+  const finalOffset = -baseOffset - user; // [offset:] 按标准(正值=歌词提前)；全局 offset 正数=提前
 
   const physLines = text.split("\n");
   let records = [];
@@ -1340,7 +1340,7 @@ module.exports = {
     { key: "structuredLyric", name: "返回逐字结构(lines)", hint: "1=有逐字数据时返回结构化 lines(默认)；0=只返回行级歌词 rawLrc，用于个别机型显示异常时排查" },
     { key: "debug", name: "调试(专辑栏显示取词错误)", hint: "1=在专辑栏末尾显示 DBG:... 便于排查取不到歌词的原因；默认关闭" }
   ],
-  version: "0.5.7",
+  version: "0.5.8",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
