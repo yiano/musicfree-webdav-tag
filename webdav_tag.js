@@ -1054,10 +1054,9 @@ function filterByQuery(list, query, getText) {
   }
 }
 
-async function searchMusic(query) {
+async function ensureFileCache() {
   const client = getClient();
-  if (!client) return { isEnd: true, data: [] };
-
+  if (!client) return [];
   const now = Date.now();
   const cacheExpired = now - cachedData.lastFetchTime > CACHE_TTL;
 
@@ -1076,7 +1075,6 @@ async function searchMusic(query) {
         .filter(function (r) { return r.status === "fulfilled"; })
         .reduce(function (acc, r) { return acc.concat(r.value); }, []);
       if (list.length === 0) {
-        // 扫描结果为空多半是当时的网络/目录请求失败（错误被吞成了空），不要锁定 1 小时缓存，下次搜索重试
         cachedData.cacheFileList = [];
         cachedData.lastFetchTime = 0;
       } else {
@@ -1089,12 +1087,14 @@ async function searchMusic(query) {
   }
 
   cachedData.cacheFileList = sortFiles(cachedData.cacheFileList || [], getSortMode());
+  return cachedData.cacheFileList;
+}
+
+async function searchMusic(query) {
+  await ensureFileCache();
 
   if (!query || query.trim() === "") {
-    return {
-      isEnd: true,
-      data: (cachedData.cacheFileList || []).map(mapFileToMusicItem)
-    };
+    return { isEnd: true, data: (cachedData.cacheFileList || []).map(mapFileToMusicItem) };
   }
 
   const filteredFiles = filterByQuery(cachedData.cacheFileList || [], query, function (file) { return file.filename || ""; })
@@ -1103,16 +1103,29 @@ async function searchMusic(query) {
   return { isEnd: true, data: filteredFiles };
 }
 
+const TOP_PAGE_SIZE = 100;
+
+function shuffleArray(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+  }
+  return arr;
+}
+
+// 排行榜：提供 全部歌曲 / 最近添加 / 随机100 / 各路径 入口
 async function getTopLists() {
   getClient();
-  const searchPaths = cachedData.searchPathList || ["/"];
-
-  return [{
-    title: "全部歌曲",
-    data: searchPaths.map(function (path) {
-      return { title: path, id: path };
-    })
-  }];
+  const spList = cachedData.searchPathList && cachedData.searchPathList.length ? cachedData.searchPathList : ["/"];
+  const data = [
+    { id: "@all", title: "全部歌曲", mode: "all", artist: "WebDAV(Tag)" },
+    { id: "@recent", title: "最近添加", mode: "recent", artist: "WebDAV(Tag)" },
+    { id: "@random", title: "随机 100", mode: "random", artist: "WebDAV(Tag)" }
+  ];
+  spList.forEach(function (p) {
+    data.push({ id: p, title: p, mode: "path", artist: "WebDAV(Tag)" });
+  });
+  return [{ title: "WebDAV(Tag)", data: data }];
 }
 
 async function getFolderSongs(itemId, recursive) {
@@ -1126,10 +1139,43 @@ async function getFolderSongs(itemId, recursive) {
   }
 }
 
-// 排行榜（全部歌曲）：递归包含子目录
-async function getTopListDetail(topListItem) {
-  if (!topListItem || !topListItem.id) return { musicList: [] };
-  return { musicList: await getFolderSongs(topListItem.id, true) };
+// 排行榜详情：全部/最近添加/随机100/指定路径，分页每页 100
+async function getTopListDetail(topListItem, page) {
+  page = page && page > 0 ? page : 1;
+  if (!topListItem || !topListItem.id) return { musicList: [], isEnd: true };
+
+  let mode = topListItem.mode || "";
+  const id = topListItem.id;
+  if (!mode && id.charAt(0) === "@") mode = id.slice(1);
+  if (!mode) mode = "path";
+
+  const start = (page - 1) * TOP_PAGE_SIZE;
+
+  if (mode === "all" || mode === "recent" || mode === "random") {
+    await ensureFileCache();
+    if (mode === "random") {
+      const files = shuffleArray((cachedData.cacheFileList || []).slice());
+      const slice = files.slice(0, TOP_PAGE_SIZE).map(mapFileToMusicItem);
+      return { musicList: slice, isEnd: true };
+    }
+    const files = (cachedData.cacheFileList || []).slice();
+    if (mode === "recent") files.sort(function (a, b) { return fileTimeMs(b) - fileTimeMs(a); });
+    const total = files.length;
+    const slice = files.slice(start, start + TOP_PAGE_SIZE).map(mapFileToMusicItem);
+    return { musicList: slice, isEnd: start + TOP_PAGE_SIZE >= total };
+  }
+
+  // 指定路径：递归列出并按排序，分页
+  const client = getClient();
+  if (!client) return { musicList: [], isEnd: true };
+  try {
+    const files = sortFiles(await getAudioFilesFromDirectory(client, id, true), getSortMode());
+    const total = files.length;
+    const slice = files.slice(start, start + TOP_PAGE_SIZE).map(mapFileToMusicItem);
+    return { musicList: slice, isEnd: start + TOP_PAGE_SIZE >= total };
+  } catch (e) {
+    return { musicList: [], isEnd: true };
+  }
 }
 
 // 歌单：递归包含子目录
@@ -1455,7 +1501,7 @@ module.exports = {
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
   ],
-  version: "0.6.1",
+  version: "0.7.0",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
