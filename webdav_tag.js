@@ -1124,7 +1124,7 @@ async function getTopLists() {
   getClient();
   const spList = cachedData.searchPathList && cachedData.searchPathList.length ? cachedData.searchPathList : ["/"];
   const data = [
-    { id: "@all", title: "全部歌曲", mode: "all", artist: "WebDAV(Tag)" },
+    { id: "@recent", title: "最近添加", mode: "recent", artist: "WebDAV(Tag)" },
     { id: "@random", title: "随机 100", mode: "random", artist: "WebDAV(Tag)" }
   ];
   spList.forEach(function (p) {
@@ -1401,6 +1401,65 @@ async function getLyric(musicItem) {
   return { rawLrc: "" };
 }
 
+// 作者（歌手）：取 searchPath 下第一层文件夹
+async function searchArtists(query) {
+  await ensureFileCache();
+  const spList = cachedData.searchPathList && cachedData.searchPathList.length ? cachedData.searchPathList : ["/"];
+  const map = new Map();
+  spList.forEach(function (rawSp) {
+    let sp = String(rawSp || "/").trim() || "/";
+    if (sp.length > 1) sp = sp.replace(/\/+$/, "");
+    const prefix = sp === "/" ? "/" : sp + "/";
+    (cachedData.cacheFileList || []).forEach(function (f) {
+      if (!f.filename || f.filename.indexOf(prefix) !== 0) return;
+      const rest = f.filename.slice(prefix.length);
+      const seg = rest.split("/")[0];
+      if (!seg) return;
+      const id = sp === "/" ? "/" + seg : sp + "/" + seg;
+      if (!map.has(id)) map.set(id, { id: id, title: seg, platform: "WebDAV(Tag)", worksNum: 0 });
+      map.get(id).worksNum++;
+    });
+  });
+  let arr = Array.from(map.values());
+  arr.sort(function (a, b) { return naturalCompare(a.title, b.title); });
+  arr = filterByQuery(arr, query, function (a) { return a.title + " " + a.id; });
+  return { isEnd: true, data: arr };
+}
+
+// 作者作品：music=该歌手目录下全部歌曲(分页)，album=该歌手目录下含歌文件夹
+async function getArtistWorks(artistItem, page, type) {
+  page = page && page > 0 ? page : 1;
+  if (!artistItem || !artistItem.id) return { isEnd: true, data: [] };
+  await ensureFileCache();
+  const base = artistItem.id;
+  const prefix = base.charAt(base.length - 1) === "/" ? base : base + "/";
+  const files = (cachedData.cacheFileList || []).filter(function (f) {
+    return f.filename && f.filename.indexOf(prefix) === 0;
+  });
+
+  if (type === "album") {
+    const albumMap = new Map();
+    files.forEach(function (f) {
+      const idx = f.filename.lastIndexOf("/");
+      const folder = f.filename.slice(0, idx);
+      if (!folder || folder === base) return;
+      const name = folder.split("/").pop();
+      if (!albumMap.has(folder)) {
+        albumMap.set(folder, { id: folder, title: name, artist: artistItem.title || "", platform: "WebDAV(Tag)" });
+      }
+    });
+    let albums = Array.from(albumMap.values());
+    albums.sort(function (a, b) { return naturalCompare(a.title, b.title); });
+    return { isEnd: true, data: albums };
+  }
+
+  // music
+  const sorted = sortFiles(files, getSortMode());
+  const start = (page - 1) * TOP_PAGE_SIZE;
+  const slice = sorted.slice(start, start + TOP_PAGE_SIZE).map(mapFileToMusicItem);
+  return { isEnd: start + TOP_PAGE_SIZE >= sorted.length, data: slice };
+}
+
 async function searchPlaylists(query) {
   await searchMusic("");
   const uv = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
@@ -1474,6 +1533,7 @@ async function searchAlbums(query) {
 
 async function search(query, page, type) {
   if (type === "music") return searchMusic(query);
+  if (type === "artist") return searchArtists(query);
   if (type === "album") return searchAlbums(query);
   if (type === "sheet" || type === "playlist") return searchPlaylists(query);
 
@@ -1509,9 +1569,9 @@ module.exports = {
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
   ],
-  version: "0.7.1",
+  version: "0.8.0",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
-  supportedSearchType: ["music", "lyric", "playlist", "album"],
+  supportedSearchType: ["music", "lyric", "playlist", "album", "artist"],
 
   search: search,
   getTopLists: getTopLists,
@@ -1519,6 +1579,7 @@ module.exports = {
   getPlaylistInfo: getPlaylistInfo,
   getMusicSheetInfo: getPlaylistInfo,
   getAlbumInfo: getAlbumInfo,
+  getArtistWorks: getArtistWorks,
   getMediaSource: getMediaSource,
   getMusicInfo: getMusicInfo,
   getLyric: getLyric
