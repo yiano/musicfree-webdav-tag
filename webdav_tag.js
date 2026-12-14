@@ -836,26 +836,57 @@ function getClient() {
   return cachedData.client;
 }
 
-async function getAudioFilesFromDirectory(client, path, recursive) {
-  try {
-    const items = await client.getDirectoryContents(path);
-    const audioFiles = [];
+// 并发限流器：限制同时进行的目录请求数，避免拖垮服务器
+function makeLimiter(n) {
+  let active = 0;
+  const queue = [];
+  function run() {
+    while (active < n && queue.length) {
+      const job = queue.shift();
+      active++;
+      Promise.resolve().then(job.fn).then(function (v) { job.resolve(v); }, function (e) { job.reject(e); }).then(function () { active--; run(); });
+    }
+  }
+  return function (fn) {
+    return new Promise(function (resolve, reject) {
+      queue.push({ fn: fn, resolve: resolve, reject: reject });
+      run();
+    });
+  };
+}
+const SCAN_CONCURRENCY = 4;
+const scanLimit = makeLimiter(SCAN_CONCURRENCY);
 
-    for (const item of items) {
-      if (item.type === "directory" && recursive) {
-        const subDirFiles = await getAudioFilesFromDirectory(client, item.filename, recursive);
-        audioFiles.push.apply(audioFiles, subDirFiles);
-      } else if (item.type === "file") {
-        const isAudio = (item.mime && item.mime.indexOf("audio") === 0) ||
-          /\.(mp3|flac|m4a|aac|wav|ogg|opus|ape|wma)$/i.test(item.filename || item.basename);
-        if (isAudio) audioFiles.push(item);
+function isAudioItem(item) {
+  return (item.mime && item.mime.indexOf("audio") === 0) ||
+    /\.(mp3|flac|m4a|aac|wav|ogg|opus|ape|wma)$/i.test(item.filename || item.basename || "");
+}
+
+// 递归扫描：子目录并发（总并发受 scanLimit 限制）
+async function getAudioFilesFromDirectory(client, path, recursive) {
+  const out = [];
+  async function walk(p) {
+    let items = [];
+    try {
+      items = await scanLimit(function () { return client.getDirectoryContents(p); });
+    } catch (e) {
+      return;
+    }
+    const dirs = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.type === "directory") {
+        if (recursive) dirs.push(item.filename);
+      } else if (item.type === "file" && isAudioItem(item)) {
+        out.push(item);
       }
     }
-
-    return audioFiles;
-  } catch (error) {
-    return [];
+    if (dirs.length) {
+      await Promise.all(dirs.map(function (d) { return walk(d); }));
+    }
   }
+  await walk(path);
+  return out;
 }
 
 // ---------- 排序 ----------
@@ -1084,16 +1115,25 @@ async function ensureFileCache() {
       if (list.length === 0) {
         cachedData.cacheFileList = [];
         cachedData.lastFetchTime = 0;
+        cachedData.sortedMode = null;
+        cachedData.treeCache = null;
       } else {
         cachedData.cacheFileList = list;
         cachedData.lastFetchTime = now;
+        cachedData.sortedMode = null;
+        cachedData.treeCache = null;
       }
     } catch (error) {
       cachedData.cacheFileList = [];
     }
   }
 
-  cachedData.cacheFileList = sortFiles(cachedData.cacheFileList || [], getSortMode());
+  const __mode = getSortMode();
+  if (cachedData.sortedMode !== __mode || !cachedData.sortedMode) {
+    cachedData.cacheFileList = sortFiles(cachedData.cacheFileList || [], __mode);
+    cachedData.sortedMode = __mode;
+    cachedData.treeCache = null;
+  }
   return cachedData.cacheFileList;
 }
 
@@ -1486,14 +1526,21 @@ async function getArtistWorks(artistItem, page, type) {
 }
 
 async function searchPlaylists(query) {
-  await searchMusic("");
+  await ensureFileCache();
   const uv = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
   const treeMode = String((uv && uv.playlistTree) || "1") !== "0";
   const spList = cachedData.searchPathList && cachedData.searchPathList.length ? cachedData.searchPathList : ["/"];
   const sheetMap = new Map();
 
   if (treeMode) {
-    const treeSheets = buildTreeSheets(spList, cachedData.cacheFileList);
+    const treeKey = spList.join(",");
+    let treeSheets;
+    if (cachedData.treeCache && cachedData.treeCache.ref === cachedData.cacheFileList && cachedData.treeCache.key === treeKey) {
+      treeSheets = cachedData.treeCache.sheets;
+    } else {
+      treeSheets = buildTreeSheets(spList, cachedData.cacheFileList);
+      cachedData.treeCache = { ref: cachedData.cacheFileList, key: treeKey, sheets: treeSheets };
+    }
     treeSheets.forEach(function (s) {
       sheetMap.set(s.id, { id: s.id, platform: "WebDAV(Tag)", title: s.title, artist: "WebDAV(Tag)", __order: s.order });
     });
@@ -1538,7 +1585,7 @@ async function searchPlaylists(query) {
 
 // 专辑：只列“直接包含音频文件”的文件夹（不含子目录、不列中间层容器）
 async function searchAlbums(query) {
-  await searchMusic("");
+  await ensureFileCache();
   const folderMap = new Map();
   (cachedData.cacheFileList || []).forEach(function (file) {
     if (!file.filename) return;
@@ -1595,7 +1642,7 @@ module.exports = {
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
   ],
-  version: "0.8.3",
+  version: "0.8.4",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album", "artist"],
 
