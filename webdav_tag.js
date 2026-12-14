@@ -22,6 +22,7 @@ const { createClient, AuthType } = require("webdav");
 let axios = null;
 try { axios = require("axios"); } catch (e) { axios = null; }
 let lastHttpError = "";
+let FILENAME_FORMAT = "title-artist";
 
 let cachedData = {
   client: null,
@@ -159,8 +160,13 @@ function formatMusicInfo(basename) {
   let artist = "未知作者";
   if (name.includes(" - ")) {
     const parts = name.split(" - ");
-    title = parts[0].trim();
-    artist = parts.slice(1).join(" - ").trim();
+    if (FILENAME_FORMAT === "artist-title") {
+      artist = parts[0].trim();
+      title = parts.slice(1).join(" - ").trim();
+    } else {
+      title = parts[0].trim();
+      artist = parts.slice(1).join(" - ").trim();
+    }
   }
 
   return { title: title, artist: artist, ext: ext };
@@ -787,6 +793,7 @@ function processLyric(raw, userOffsetSetting) {
 
 function getClient() {
   const userVars = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
+  FILENAME_FORMAT = String((userVars && userVars.filenameFormat) || "").trim().toLowerCase().indexOf("artist") === 0 ? "artist-title" : "title-artist";
   const url = userVars.url;
   const username = userVars.username;
   const password = userVars.password;
@@ -1584,10 +1591,11 @@ module.exports = {
     { key: "searchPath", name: "存放歌曲的路径", hint: "多个路径用逗号分隔，例如: /Music,/Audio" },
     { key: "globalOffset", name: "全局歌词偏移(ms)", hint: "例如: 500(提前半秒) 或 -500(推迟半秒)，默认为 0" },
     { key: "sortOrder", name: "排序方式", hint: "默认 mtime-desc(修改时间新→旧)；可选 mtime-asc / name / name-desc / path(服务器顺序)" },
+    { key: "filenameFormat", name: "文件名格式", hint: "默认「歌名-歌手」(如 青花瓷 - 周杰伦)；若你的文件是「歌手-歌名」(如 周杰伦 - 青花瓷)，填 artist-title" },
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
   ],
-  version: "0.8.2",
+  version: "0.8.3",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album", "artist"],
 
