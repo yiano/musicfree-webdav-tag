@@ -1,0 +1,10 @@
+{
+  "desc": "yiano 的 MusicFree 插件源（WebDAV 标签歌词）",
+  "plugins": [
+    {
+      "name": "WebDAV(Tag)",
+      "url": "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
+      "version": "0.4.5"
+    }
+  ]
+}
