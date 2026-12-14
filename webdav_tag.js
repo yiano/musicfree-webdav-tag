@@ -989,10 +989,17 @@ async function searchMusic(query) {
 
     try {
       const results = await Promise.allSettled(filePromises);
-      cachedData.cacheFileList = results
+      const list = results
         .filter(function (r) { return r.status === "fulfilled"; })
         .reduce(function (acc, r) { return acc.concat(r.value); }, []);
-      cachedData.lastFetchTime = now;
+      if (list.length === 0) {
+        // 扫描结果为空多半是当时的网络/目录请求失败（错误被吞成了空），不要锁定 1 小时缓存，下次搜索重试
+        cachedData.cacheFileList = [];
+        cachedData.lastFetchTime = 0;
+      } else {
+        cachedData.cacheFileList = list;
+        cachedData.lastFetchTime = now;
+      }
     } catch (error) {
       cachedData.cacheFileList = [];
     }
@@ -1333,7 +1340,7 @@ module.exports = {
     { key: "structuredLyric", name: "返回逐字结构(lines)", hint: "1=有逐字数据时返回结构化 lines(默认)；0=只返回行级歌词 rawLrc，用于个别机型显示异常时排查" },
     { key: "debug", name: "调试(专辑栏显示取词错误)", hint: "1=在专辑栏末尾显示 DBG:... 便于排查取不到歌词的原因；默认关闭" }
   ],
-  version: "0.5.6",
+  version: "0.5.7",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album"],
 
