@@ -674,7 +674,7 @@ function processLyric(raw, userOffsetSetting) {
     if (!parsed) continue;
     for (let k = 0; k < parsed.length; k++) {
       const p = parsed[k];
-      if (p && p.text) records.push(p);
+      if (p && p.text) { p.ridx = records.length; records.push(p); }
     }
   }
 
@@ -706,7 +706,7 @@ function processLyric(raw, userOffsetSetting) {
     }
   }
 
-  records.sort(function (a, b) { return a.adj - b.adj; });
+  records.sort(function (a, b) { return a.adj - b.adj || (a.ridx || 0) - (b.ridx || 0); });
   records = reconstructVerticalLines(records);
 
   // 按时间聚组（同句的原文/译文落在同一组）
@@ -733,10 +733,8 @@ function processLyric(raw, userOffsetSetting) {
     if (uniq.length === 1) {
       entries.push({ orig: uniq[0], trans: "", rom: "" });
     } else {
-      let best = 0;
-      for (let k = 1; k < uniq.length; k++) {
-        if (textScore(uniq[k].text) > textScore(uniq[best].text)) best = k;
-      }
+      // 原文取「文件里先出现的那行」：双语 LRC 通例是原文在前、译文在后（中/英/日皆适用）
+      const best = 0;
       const origScore = textScore(uniq[best].text);
       const transArr = [];
       const romArr = [];
@@ -1642,7 +1640,7 @@ module.exports = {
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
   ],
-  version: "0.8.4",
+  version: "0.8.5",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album", "artist"],
 
