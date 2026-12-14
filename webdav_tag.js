@@ -1401,7 +1401,25 @@ async function getLyric(musicItem) {
   return { rawLrc: "" };
 }
 
-// 作者（歌手）：取「搜索结果里歌曲」的演唱者（来自文件名），返回 ArtistItem(name)
+// 拆分多人演唱（如 "孙燕姿_蔡健雅" -> ["孙燕姿","蔡健雅"]）
+function splitArtists(s) {
+  const raw = String(s || "").trim();
+  if (!raw) return [];
+  const parts = raw.split(/[_、;；,，]+/);
+  const out = [];
+  const seen = {};
+  for (let i = 0; i < parts.length; i++) {
+    const n = parts[i].trim();
+    if (!n || n === "未知作者") continue;
+    const k = n.toLowerCase();
+    if (seen[k]) continue;
+    seen[k] = 1;
+    out.push(n);
+  }
+  return out;
+}
+
+// 作者（歌手）：取「搜索结果里歌曲」的演唱者（来自文件名，可多人），返回 ArtistItem(name)
 async function searchArtists(query) {
   await ensureFileCache();
   const files = cachedData.cacheFileList || [];
@@ -1411,11 +1429,13 @@ async function searchArtists(query) {
   base.forEach(function (f) {
     const bn = f.basename || (f.filename ? f.filename.split("/").pop() : "");
     const info = formatMusicInfo(bn);
-    const name = info.artist || "";
-    if (!name || name === "未知作者") return;
-    const key = name.toLowerCase();
-    if (!map.has(key)) map.set(key, { id: name, name: name, platform: "WebDAV(Tag)", worksNum: 0 });
-    map.get(key).worksNum++;
+    const names = splitArtists(info.artist);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      const key = name.toLowerCase();
+      if (!map.has(key)) map.set(key, { id: name, name: name, platform: "WebDAV(Tag)", worksNum: 0 });
+      map.get(key).worksNum++;
+    }
   });
   let arr = Array.from(map.values());
   arr.sort(function (x, y) { return naturalCompare(x.name, y.name); });
@@ -1432,7 +1452,9 @@ async function getArtistWorks(artistItem, page, type) {
   const key = String(artistName).toLowerCase();
   const files = (cachedData.cacheFileList || []).filter(function (f) {
     const bn = f.basename || (f.filename ? f.filename.split("/").pop() : "");
-    return String(formatMusicInfo(bn).artist || "").toLowerCase() === key;
+    const names = splitArtists(formatMusicInfo(bn).artist);
+    for (let i = 0; i < names.length; i++) { if (names[i].toLowerCase() === key) return true; }
+    return false;
   });
 
   if (type === "album") {
@@ -1565,7 +1587,7 @@ module.exports = {
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
   ],
-  version: "0.8.1",
+  version: "0.8.2",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album", "artist"],
 
