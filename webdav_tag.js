@@ -14,6 +14,12 @@
  * 5. 译文自动识别：日文/韩文/中文原文与纯拉丁译文自动区分（修正旧版中英对照颠倒的问题）
  * 6. rawLrc 不再依赖 [offset:] 标签，偏移直接写入每行时间戳，兼容性更好
  * 7. 其余能力保留：纯文件名或完整路径作 ID、歌单/专辑 TAB 搜索、专辑名从标签读取
+ *
+ * V0.9.1 更新（适配 MusicFree 1.0.2）:
+ * 1. 修复 LDDC 行内逐字双语歌词「译文错位」：译文行时间比下一句原文早 10ms 会被归到下一句，
+ *    检测到这种模式后按文件顺序把译文行归回上一句原文
+ * 2. 原文/译文按文件行序判定（双语 LRC 原文在前、译文在后），中/英/日都正确
+ * 3. 罗马音：支持与原文同一时间戳、或写在上一句结束时间（LDDC 写法）的纯拉丁行
  */
 
 "use strict";
@@ -703,6 +709,30 @@ function processLyric(raw, userOffsetSetting) {
         continue;
       }
       lastStart = r.adj;
+    }
+  }
+
+  // 修复 LDDC 行内逐字双语格式的「译文错位」：这类文件把译文行写在「下一句原文开始前 10ms」，
+  // 按时间分组时会被归到下一句，导致原文/译文整体错位。检测到这种模式后，把译文行归回上一句原文。
+  {
+    const hasWordsAny = records.some(function (r) { return r.words && r.words.length; });
+    if (hasWordsAny) {
+      let shifted = 0;
+      for (let i = 0; i < records.length - 1; i++) {
+        const cur = records[i], nxt = records[i + 1];
+        if (!(cur.words && cur.words.length) && nxt.words && nxt.words.length) {
+          const g = nxt.adj - cur.adj;
+          if (g > 0 && g <= 60) shifted++;
+        }
+      }
+      if (shifted >= 3) {
+        let lastWordsStart = null;
+        for (let i = 0; i < records.length; i++) {
+          const cur = records[i];
+          if (cur.words && cur.words.length) { lastWordsStart = cur.adj; continue; }
+          if (lastWordsStart != null) cur.adj = lastWordsStart;
+        }
+      }
     }
   }
 
@@ -1684,7 +1714,7 @@ module.exports = {
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
   ],
-  version: "0.8.7",
+  version: "0.9.1",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album", "artist"],
 
