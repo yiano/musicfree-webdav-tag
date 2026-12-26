@@ -1,25 +1,31 @@
 /* ⚠️ AI 生成插件（AI-generated plugin）：本插件由 AI 辅助编写，仅供学习与自用，请自行评估风险。 */
 /* MusicFree WebDAV 插件（读取内嵌标签歌词 / 专辑名）
- * 仅适用于 <歌曲名 - 歌手.扩展名> 的文件名格式，否则可能歌名歌手位置相反
- * 专辑名与歌词优先读取音频文件内嵌标签，读取不到时建议再装一个音源来搜歌词
+ * 默认适用于 <歌曲名 - 歌手.扩展名> 的文件名格式，可通过变量 filenameFormat 切换为 <歌手 - 歌名>
+ * 专辑名与歌词优先读取音频文件内嵌标签，其次同目录 .lrc，读取不到时建议再装一个音源来搜歌词
  * 全局 offset 填正数提前、负数推迟
  *
  * 基于 [https://gitee.com/maotoumao/MusicFreePlugins] 及 [https://gitee.com/mcck-tools/other/raw/master/musicfree/webdav.js] 修改
  *
- * V0.4.0 更新（适配 MusicFree 1.0.1+ 逐字歌词）:
- * 1. 新歌词引擎 processLyric：解析后同时产出 行级原始歌词 rawLrc、译文 translation 与结构化逐字歌词 lines
- * 2. 逐字解析支持：行内逐字 LRC（[mm:ss.xxx]桃[mm:ss.xxx]花…，QQ/酷狗导出常见）、增强型 LRC（<mm:ss.xx> 逐字标签）、QRC（(start,dur) 逐字）、KRC（<off,dur,0> 逐字）、标准 LRC
- * 3. 逐字时间全部换算成"从曲目 0ms 起的绝对毫秒"，并已把 [offset:] 与全局 offset 一并算入（符合插件协议）
- * 4. 仅当确实解析到逐字时间轴时才返回 lines；只有行级歌词时照常只返回 rawLrc，避免旧版/降级体验变差
- * 5. 译文自动识别：日文/韩文/中文原文与纯拉丁译文自动区分（修正旧版中英对照颠倒的问题）
- * 6. rawLrc 不再依赖 [offset:] 标签，偏移直接写入每行时间戳，兼容性更好
- * 7. 其余能力保留：纯文件名或完整路径作 ID、歌单/专辑 TAB 搜索、专辑名从标签读取
- *
- * V0.9.1 更新（适配 MusicFree 1.0.2）:
- * 1. 修复 LDDC 行内逐字双语歌词「译文错位」：译文行时间比下一句原文早 10ms 会被归到下一句，
- *    检测到这种模式后按文件顺序把译文行归回上一句原文
- * 2. 原文/译文按文件行序判定（双语 LRC 原文在前、译文在后），中/英/日都正确
- * 3. 罗马音：支持与原文同一时间戳、或写在上一句结束时间（LDDC 写法）的纯拉丁行
+ * V1.0.0 重构优化:
+ * 1. 网络与缓存优化：
+ *    - 切歌时 getMusicInfo / getLyric 并发请求去重（合并为单次 Range 请求）并缓存解析结果
+ *    - 自适应 Range（默认首包 256KB，遇超大内嵌封面按需补拉至最多 4MB；APE 与尾部 moov 的 M4A 自动读文件尾）
+ *    - 扫描目录时顺带索引 .lrc 旁挂文件，无 .lrc 时 0 次网络请求；401/403/404 不再重复回退重试；httpGetText 增加超时
+ *    - ensureFileCache 并发锁，防止多 Tab 同时触发重复全库扫描
+ *    - 歌单 / 专辑 / 排行榜路径页优先复用目录缓存，翻页不再重复扫描 WebDAV
+ * 2. 标签解析修复与增强：
+ *    - 修复 ID3v2 USLT 的 UTF-16 空终止符截断、encodingType=2(UTF-16BE)、扩展头跳过、ID3v2.2 及 TXXX(LYRICS) 兼容
+ *    - 修复 ID3v2 + FLAC 容器回退逻辑；新增 Ogg 多页重组与 Opus(OpusTags) 支持
+ *    - MP4 改为按 Atom 盒结构解析并支持尾部 moov；APE 支持从文件尾读取 APEv2 标签
+ *    - 修复无 TextDecoder 环境下 4 字节 UTF-8（Emoji/扩展字）与 UTF-8 Base64 编码
+ * 3. 歌词引擎修复与协议对齐：
+ *    - 修复 QRC 绝对时间戳被重复叠加的问题，并保留 KRC/QRC 的单字持续时间及增强/行内 LRC 行尾结束时间
+ *    - 缓存原始歌词文本，修改 globalOffset 立即生效；新增 LRU 缓存上限避免内存增长
+ *    - 保留无时间轴的纯文本内嵌歌词；修复多时间戳复唱共享 words 引用、分组抖动误选译文、英文句被误判罗马音
+ *    - 按 env.capabilities?.structuredLyric 决定是否生成 lines；歌词搜索改为并发取词并附带 rawLrcTxt
+ * 4. 搜索 / 分页 / 协议与体验优化：
+ *    - 搜索、歌单、专辑统一支持分页与 isEnd；预计算文件 mtime 与搜索别名展开
+ *    - searchPath 路径规范化与多路径编号去重；splitArtists 补齐 / 分隔；支持免密匿名 WebDAV；重启续播不丢失文件大小
  */
 
 "use strict";
@@ -27,50 +33,128 @@
 const { createClient, AuthType } = require("webdav");
 let axios = null;
 try { axios = require("axios"); } catch (e) { axios = null; }
-let lastHttpError = "";
-let FILENAME_FORMAT = "title-artist";
+let CryptoJS = null;
+try { CryptoJS = require("crypto-js"); } catch (e) { CryptoJS = null; }
 
-let cachedData = {
-  client: null,
-  url: null,
-  username: null,
-  password: null,
-  searchPath: null,
-  searchPathList: null,
-  cacheFileList: null,
-  lastFetchTime: 0,
-  lyric: {},
-  fileMetaMap: {}
-};
-
+const PLUGIN_NAME = "WebDAV(Tag)";
 const CACHE_TTL = 60 * 60 * 1000;
-const RANGE_BYTES = 1048575; // 读取文件头部 1MB 用于解析标签
+const SCAN_CONCURRENCY = 4;
+const PAGE_SIZE = 100;
+const HEAD_INIT_BYTES = 262144;         // 首包读取 256KB
+const HEAD_MAX_BYTES = 4 * 1024 * 1024; // 遇超大内嵌封面时最多补拉至 4MB
+const TAIL_BYTES = 262144;              // 尾部读取 256KB（APE / 尾部 moov 的 M4A）
+const META_CACHE_LIMIT = 200;           // 原始标签/歌词缓存上限
+const LYRIC_RESULT_CACHE_LIMIT = 100;   // 已处理歌词结果缓存上限
+const HTTP_TIMEOUT_MS = 8500;
+
+let cachedData = createEmptyCache();
+
+function createEmptyCache() {
+  return {
+    client: null,
+    url: null,
+    username: null,
+    password: null,
+    searchPath: null,
+    searchPathList: ["/"],
+    cacheFileList: null,
+    lrcMap: null,           // Map<lowerPath, exactPath>
+    lastFetchTime: 0,
+    fetchPromise: null,
+    sortedMode: null,
+    treeCache: null,
+    fileMetaMap: {},        // fullPath -> { ext, size, album }
+    metaCache: new Map(),   // fullPath -> { album, rawLyric, sidecarChecked }
+    metaInFlight: new Map(),// fullPath -> Promise
+    lyricResultCache: new Map() // cacheKey -> processedLyric
+  };
+}
+
+function lruSet(map, key, value, limit) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+}
+
+function getUserVars() {
+  if (typeof env === "undefined" || !env) return {};
+  return env.getUserVariables ? (env.getUserVariables() || {}) : (env.userVariables || {});
+}
+
+function isStructuredLyricSupported() {
+  return typeof env !== "undefined" && !!(env && env.capabilities && env.capabilities.structuredLyric === true);
+}
+
+function getFilenameFormat() {
+  const userVars = getUserVars();
+  const fmtRaw = String((userVars && userVars.filenameFormat) || "").trim().toLowerCase();
+  return (fmtRaw === "2" || fmtRaw.indexOf("artist") === 0) ? "artist-title" : "title-artist";
+}
+
+function normalizeWebdavPath(p) {
+  let s = String(p || "/").trim().replace(/\\/g, "/");
+  if (!s) return "/";
+  if (s.charAt(0) !== "/") s = "/" + s;
+  s = s.replace(/\/{2,}/g, "/");
+  if (s.length > 1) s = s.replace(/\/+$/, "");
+  return s;
+}
+
+/* ==================== 编码与文本工具 ==================== */
 
 function toBase64(str) {
-  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
-  let output = "";
-  let block = 0, charCode, idx = 0, map = chars;
+  const input = String(str == null ? "" : str);
+  if (CryptoJS && CryptoJS.enc && CryptoJS.enc.Utf8 && CryptoJS.enc.Base64) {
+    try {
+      return CryptoJS.enc.Utf8.parse(input).toString(CryptoJS.enc.Base64);
+    } catch (e) {}
+  }
 
-  let utf8Str = "";
-  for (let i = 0; i < str.length; i++) {
-    let c = str.charCodeAt(i);
-    if (c < 128) {
-      utf8Str += String.fromCharCode(c);
-    } else if (c > 127 && c < 2048) {
-      utf8Str += String.fromCharCode((c >> 6) | 192);
-      utf8Str += String.fromCharCode((c & 63) | 128);
+  // 纯 JS UTF-8 转字节数组（完整支持 4 字节代理对）
+  const bytes = [];
+  for (let i = 0; i < input.length; i++) {
+    let cp = input.charCodeAt(i);
+    if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < input.length) {
+      const next = input.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (next - 0xDC00);
+        i++;
+      }
+    }
+    if (cp < 0x80) {
+      bytes.push(cp);
+    } else if (cp < 0x800) {
+      bytes.push((cp >> 6) | 0xC0, (cp & 0x3F) | 0x80);
+    } else if (cp < 0x10000) {
+      bytes.push((cp >> 12) | 0xE0, ((cp >> 6) & 0x3F) | 0x80, (cp & 0x3F) | 0x80);
     } else {
-      utf8Str += String.fromCharCode((c >> 12) | 224);
-      utf8Str += String.fromCharCode(((c >> 6) & 63) | 128);
-      utf8Str += String.fromCharCode((c & 63) | 128);
+      bytes.push(
+        (cp >> 18) | 0xF0,
+        ((cp >> 12) & 0x3F) | 0x80,
+        ((cp >> 6) & 0x3F) | 0x80,
+        (cp & 0x3F) | 0x80
+      );
     }
   }
 
-  for (let i = 0; utf8Str.charAt(i | 0) || (map = "=", i % 1); output += map.charAt(63 & block >> 8 - i % 1 * 8)) {
-    charCode = utf8Str.charCodeAt(i += 3 / 4);
-    block = block << 8 | charCode;
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const b1 = has1 ? bytes[i + 1] : 0;
+    const b2 = has2 ? bytes[i + 2] : 0;
+    const n = (b0 << 16) | (b1 << 8) | b2;
+    out += chars[(n >> 18) & 63];
+    out += chars[(n >> 12) & 63];
+    out += has1 ? chars[(n >> 6) & 63] : "=";
+    out += has2 ? chars[n & 63] : "=";
   }
-  return output;
+  return out;
 }
 
 function formatFileSize(bytes) {
@@ -85,11 +169,57 @@ function formatFileSize(bytes) {
   return size.toFixed(i === 0 ? 0 : 1) + " " + units[i];
 }
 
+function codesToString(codes) {
+  if (!codes.length) return "";
+  const CHUNK = 4096;
+  if (codes.length <= CHUNK) return String.fromCharCode.apply(null, codes);
+  let out = "";
+  for (let i = 0; i < codes.length; i += CHUNK) {
+    out += String.fromCharCode.apply(null, codes.slice(i, i + CHUNK));
+  }
+  return out;
+}
+
+function cleanDecodedString(str) {
+  if (!str) return "";
+  return str
+    .replace(/^[\uFEFF\uFFFE]+/, "")
+    .replace(/\0/g, "")
+    .replace(/[\u0085\u2028\u2029\u200B]/g, "")
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
+    .trim();
+}
+
+function decodeUtf8Manual(slice) {
+  const codes = [];
+  for (let i = 0; i < slice.length;) {
+    const b1 = slice[i++];
+    if (b1 < 0x80) {
+      codes.push(b1);
+    } else if ((b1 & 0xE0) === 0xC0 && i < slice.length) {
+      const b2 = slice[i++];
+      codes.push(((b1 & 0x1F) << 6) | (b2 & 0x3F));
+    } else if ((b1 & 0xF0) === 0xE0 && i + 1 < slice.length) {
+      const b2 = slice[i++];
+      const b3 = slice[i++];
+      codes.push(((b1 & 0x0F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F));
+    } else if ((b1 & 0xF8) === 0xF0 && i + 2 < slice.length) {
+      const b2 = slice[i++];
+      const b3 = slice[i++];
+      const b4 = slice[i++];
+      const cp = ((b1 & 0x07) << 18) | ((b2 & 0x3F) << 12) | ((b3 & 0x3F) << 6) | (b4 & 0x3F);
+      if (cp >= 0x10000 && cp <= 0x10FFFF) {
+        const off = cp - 0x10000;
+        codes.push(0xD800 | (off >> 10), 0xDC00 | (off & 0x3FF));
+      }
+    }
+  }
+  return codesToString(codes);
+}
+
 function smartDecode(bytes, defaultEncoding) {
   if (!bytes || !bytes.length) return "";
-  defaultEncoding = defaultEncoding || "utf-8";
-
-  let enc = defaultEncoding;
+  let enc = defaultEncoding || "utf-8";
   let start = 0;
 
   if (bytes.length >= 2) {
@@ -105,54 +235,68 @@ function smartDecode(bytes, defaultEncoding) {
     }
   }
 
-  const slice = bytes.subarray(start);
+  const slice = start > 0 ? bytes.subarray(start) : bytes;
+  if (!slice.length) return "";
 
-  try {
-    if (typeof TextDecoder !== "undefined") {
-      const decoder = new TextDecoder(enc, { fatal: false, ignoreBOM: true });
-      const decoded = decoder.decode(slice);
-      return cleanDecodedString(decoded);
+  if (typeof TextDecoder !== "undefined") {
+    if (enc === "latin1-or-gbk") {
+      try {
+        const u8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(slice);
+        return cleanDecodedString(u8);
+      } catch (e) {}
+      try {
+        const gbk = new TextDecoder("gbk", { fatal: false, ignoreBOM: true }).decode(slice);
+        if (gbk.indexOf("\uFFFD") === -1) return cleanDecodedString(gbk);
+      } catch (e) {}
+      try {
+        const latin = new TextDecoder("iso-8859-1", { fatal: false, ignoreBOM: true }).decode(slice);
+        return cleanDecodedString(latin);
+      } catch (e) {}
+    } else {
+      try {
+        const decoded = new TextDecoder(enc, { fatal: false, ignoreBOM: true }).decode(slice);
+        return cleanDecodedString(decoded);
+      } catch (e) {}
     }
-  } catch (e) {}
+  }
 
+  // 无 TextDecoder 时的纯 JS 降级解码
   let text = "";
   if (enc === "utf-16le") {
+    const codes = [];
     for (let i = 0; i + 1 < slice.length; i += 2) {
-      text += String.fromCharCode(slice[i] | (slice[i + 1] << 8));
+      codes.push(slice[i] | (slice[i + 1] << 8));
     }
+    text = codesToString(codes);
   } else if (enc === "utf-16be") {
+    const codes = [];
     for (let i = 0; i + 1 < slice.length; i += 2) {
-      text += String.fromCharCode((slice[i] << 8) | slice[i + 1]);
+      codes.push((slice[i] << 8) | slice[i + 1]);
     }
+    text = codesToString(codes);
+  } else if (enc === "ascii" || enc === "iso-8859-1") {
+    const codes = [];
+    for (let i = 0; i < slice.length; i++) codes.push(slice[i]);
+    text = codesToString(codes);
   } else {
-    for (let i = 0; i < slice.length;) {
-      const b1 = slice[i++];
-      if (b1 < 0x80) {
-        text += String.fromCharCode(b1);
-      } else if ((b1 >> 5) === 0x06 && i < slice.length) {
-        text += String.fromCharCode(((b1 & 0x1F) << 6) | (slice[i++] & 0x3F));
-      } else if ((b1 >> 4) === 0x0E && i + 1 < slice.length) {
-        text += String.fromCharCode(((b1 & 0x0F) << 12) | ((slice[i++] & 0x3F) << 6) | (slice[i++] & 0x3F));
-      } else if (i < slice.length) {
-        i++;
-      }
-    }
+    text = decodeUtf8Manual(slice);
   }
 
   return cleanDecodedString(text);
 }
 
-function cleanDecodedString(str) {
-  if (!str) return "";
-  return str
-    .replace(/^[\uFEFF\uFFFE]+/, "")
-    .replace(/\0/g, "").replace(/[\u0085\u2028\u2029\u200B]/g, "")
-    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
-    .trim();
+function readAscii(bytes, start, len) {
+  let out = "";
+  const end = Math.min(bytes.length, start + len);
+  for (let i = start; i < end; i++) out += String.fromCharCode(bytes[i]);
+  return out;
 }
 
-function formatMusicInfo(basename) {
+function formatMusicInfo(basename, format) {
+  const fmt = format || getFilenameFormat();
   let name = basename || "";
+  const slashIdx = name.lastIndexOf("/");
+  if (slashIdx !== -1) name = name.slice(slashIdx + 1);
   const dotIndex = name.lastIndexOf(".");
   let ext = "";
   if (dotIndex !== -1) {
@@ -164,9 +308,9 @@ function formatMusicInfo(basename) {
 
   let title = name;
   let artist = "未知作者";
-  if (name.includes(" - ")) {
+  if (name.indexOf(" - ") !== -1) {
     const parts = name.split(" - ");
-    if (FILENAME_FORMAT === "artist-title") {
+    if (fmt === "artist-title") {
       artist = parts[0].trim();
       title = parts.slice(1).join(" - ").trim();
     } else {
@@ -175,179 +319,484 @@ function formatMusicInfo(basename) {
     }
   }
 
-  return { title: title, artist: artist, ext: ext };
+  return { title: title || "未知歌曲", artist: artist || "未知作者", ext: ext };
 }
 
-function parseEmbeddedMetadata(arrayBuffer) {
-  const result = { lyric: null, album: null };
-  try {
-    const bytes = new Uint8Array(arrayBuffer);
-    const view = new DataView(arrayBuffer);
+/* ==================== 音频标签二进制解析 ==================== */
 
-    // 兼容「ID3v2 头 + FLAC」这种不规范文件：定位真正的 fLaC 起始位置
-    let flacPos = -1;
-    if (bytes.length >= 4 && bytes[0] === 0x66 && bytes[1] === 0x4C && bytes[2] === 0x61 && bytes[3] === 0x43) {
-      flacPos = 0;
-    } else if (bytes.length >= 14 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
-      const tagSize = ((bytes[6] & 0x7F) << 21) | ((bytes[7] & 0x7F) << 14) | ((bytes[8] & 0x7F) << 7) | (bytes[9] & 0x7F);
-      let pos = 10 + tagSize;
-      if (bytes[5] & 0x10) pos += 10;
-      if (pos + 4 <= bytes.length && bytes[pos] === 0x66 && bytes[pos + 1] === 0x4C && bytes[pos + 2] === 0x61 && bytes[pos + 3] === 0x43) {
-        flacPos = pos;
+function extractVorbisComments(bytes, view, startOffset, endOffset, result) {
+  let p = startOffset;
+  if (p + 4 > endOffset) return;
+  const vendorLen = view.getUint32(p, true);
+  p += 4 + vendorLen;
+  if (p + 4 > endOffset) return;
+  const count = view.getUint32(p, true);
+  p += 4;
+  for (let i = 0; i < count; i++) {
+    if (p + 4 > endOffset) break;
+    const cLen = view.getUint32(p, true);
+    p += 4;
+    if (p + cLen > endOffset) break;
+    const c = smartDecode(bytes.subarray(p, p + cLen), "utf-8");
+    p += cLen;
+    if (!result.lyric && /^(lyrics|unsyncedlyrics|lyric)=/i.test(c)) {
+      result.lyric = c.replace(/^(lyrics|unsyncedlyrics|lyric)=/i, "").trim();
+    } else if (!result.album && /^album=/i.test(c)) {
+      result.album = c.replace(/^album=/i, "").trim();
+    }
+  }
+}
+
+function readSynchsafe32(bytes, offset) {
+  return ((bytes[offset] & 0x7F) << 21) |
+    ((bytes[offset + 1] & 0x7F) << 14) |
+    ((bytes[offset + 2] & 0x7F) << 7) |
+    (bytes[offset + 3] & 0x7F);
+}
+
+function id3EncodingName(encodingType) {
+  if (encodingType === 1) return "utf-16le";
+  if (encodingType === 2) return "utf-16be";
+  if (encodingType === 3) return "utf-8";
+  return "latin1-or-gbk";
+}
+
+function skipId3NullTerminated(bytes, start, end, encodingType) {
+  let p = start;
+  if (encodingType === 1 || encodingType === 2) {
+    while (p + 1 < end && !(bytes[p] === 0 && bytes[p + 1] === 0)) p += 2;
+    return p + 2 <= end ? p + 2 : end;
+  }
+  while (p < end && bytes[p] !== 0) p++;
+  return p + 1 <= end ? p + 1 : end;
+}
+
+function parseId3v2(bytes, view, result) {
+  if (bytes.length < 10 || bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) return;
+  const id3Version = bytes[3];
+  const flags = bytes[5];
+  const tagSize = readSynchsafe32(bytes, 6);
+  const fullTagEnd = 10 + tagSize;
+  const tagEnd = Math.min(bytes.length, fullTagEnd);
+
+  let offset = 10;
+  // 跳过 ID3v2 Extended Header
+  if (flags & 0x40) {
+    if (offset + 4 <= tagEnd) {
+      if (id3Version === 4) {
+        const extSize = readSynchsafe32(bytes, offset);
+        if (extSize >= 6) offset += extSize;
+      } else if (id3Version === 3) {
+        const extSize = view.getUint32(offset, false);
+        offset += 4 + extSize;
       }
     }
+  }
 
-    function findFromComments(comments) {
-      for (let c of comments) {
-        if (/^(lyrics|unsyncedlyrics|lyric)=/i.test(c) && !result.lyric) {
-          result.lyric = c.replace(/^(lyrics|unsyncedlyrics|lyric)=/i, "").trim();
+  let txxxLyric = null;
+
+  if (id3Version === 2) {
+    // ID3v2.2：3 字节帧 ID + 3 字节长度
+    while (offset + 6 <= tagEnd) {
+      const frameID = readAscii(bytes, offset, 3);
+      if (!/^[A-Z0-9]{3}$/.test(frameID)) break;
+      const frameSize = (bytes[offset + 3] << 16) | (bytes[offset + 4] << 8) | bytes[offset + 5];
+      offset += 6;
+      if (frameSize <= 0 || offset + frameSize > tagEnd) {
+        if (offset + frameSize > bytes.length && !result.lyric) {
+          result.needMoreHeadBytes = Math.min(HEAD_MAX_BYTES, Math.max(fullTagEnd, offset + frameSize));
         }
-        if (/^album=/i.test(c) && !result.album) {
-          result.album = c.replace(/^album=/i, "").trim();
-        }
+        break;
       }
-    }
-
-    if (flacPos >= 0) {
-      let offset = flacPos + 4;
-      while (offset + 4 <= bytes.length) {
-        const isLast = (bytes[offset] & 0x80) !== 0;
-        const type = bytes[offset] & 0x7F;
-        const len = (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3];
-        offset += 4;
-        if (offset + len > bytes.length) break;
-
-        if (type === 4) {
-          let p = offset;
-          const vendorLen = view.getUint32(p, true);
-          p += 4 + vendorLen;
-          if (p + 4 <= offset + len) {
-            const userCommentsLen = view.getUint32(p, true);
-            p += 4;
-            const comments = [];
-            for (let i = 0; i < userCommentsLen; i++) {
-              if (p + 4 > offset + len) break;
-              const cLen = view.getUint32(p, true);
-              p += 4;
-              if (p + cLen > offset + len) break;
-              comments.push(smartDecode(bytes.subarray(p, p + cLen), "utf-8"));
-              p += cLen;
-            }
-            findFromComments(comments);
-          }
-        }
-        if (isLast) break;
-        offset += len;
+      const frameEnd = offset + frameSize;
+      if (frameID === "TAL" && !result.album) {
+        const enc = id3EncodingName(bytes[offset]);
+        result.album = smartDecode(bytes.subarray(offset + 1, frameEnd), enc);
+      } else if (frameID === "ULT" && !result.lyric && frameSize > 4) {
+        const encType = bytes[offset];
+        const p = skipId3NullTerminated(bytes, offset + 4, frameEnd, encType);
+        if (p < frameEnd) result.lyric = smartDecode(bytes.subarray(p, frameEnd), id3EncodingName(encType));
       }
-      return result;
+      offset = frameEnd;
     }
+  } else {
+    // ID3v2.3 / ID3v2.4
+    while (offset + 10 <= tagEnd) {
+      const frameID = readAscii(bytes, offset, 4);
+      if (!/^[A-Z0-9]{4}$/.test(frameID)) break;
 
-    if (bytes[0] === 0x4F && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
-      for (let i = 0; i < bytes.length - 7; i++) {
-        if (bytes[i] === 0x03 && bytes[i + 1] === 0x76 && bytes[i + 2] === 0x6F &&
-            bytes[i + 3] === 0x72 && bytes[i + 4] === 0x62 && bytes[i + 5] === 0x69 && bytes[i + 6] === 0x73) {
-          let p = i + 7;
-          if (p + 4 > bytes.length) break;
-          const vendorLen = view.getUint32(p, true);
-          p += 4 + vendorLen;
-          if (p + 4 > bytes.length) break;
-          const count = view.getUint32(p, true);
-          p += 4;
-          const comments = [];
-          for (let k = 0; k < count; k++) {
-            if (p + 4 > bytes.length) break;
-            const cLen = view.getUint32(p, true);
-            p += 4;
-            if (p + cLen > bytes.length) break;
-            comments.push(smartDecode(bytes.subarray(p, p + cLen), "utf-8"));
-            p += cLen;
-          }
-          findFromComments(comments);
-          return result;
+      let frameSize = (id3Version === 4)
+        ? readSynchsafe32(bytes, offset + 4)
+        : view.getUint32(offset + 4, false);
+      const frameFlags2 = bytes[offset + 9];
+
+      offset += 10;
+      if (frameSize <= 0) break;
+      if (offset + frameSize > tagEnd) {
+        if (offset + frameSize > bytes.length && !result.lyric) {
+          result.needMoreHeadBytes = Math.min(HEAD_MAX_BYTES, Math.max(fullTagEnd, offset + frameSize));
         }
+        break;
       }
-    }
 
-    if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
-      const id3Version = bytes[3];
-      let offset = 10;
-      while (offset + 10 <= bytes.length) {
-        let frameID = "";
-        for (let fi = 0; fi < 4; fi++) frameID += String.fromCharCode(bytes[offset + fi]);
-        if (!/^[A-Z0-9]{4}$/.test(frameID)) break;
+      let payloadStart = offset;
+      const frameEnd = offset + frameSize;
+      // ID3v2.4 Data Length Indicator (bit 0 of second flag byte)
+      if (id3Version === 4 && (frameFlags2 & 0x01) && payloadStart + 4 <= frameEnd) {
+        payloadStart += 4;
+      }
 
-        let frameSize = (id3Version === 4)
-          ? ((bytes[offset + 4] << 21) | (bytes[offset + 5] << 14) | (bytes[offset + 6] << 7) | bytes[offset + 7])
-          : view.getUint32(offset + 4, false);
-
-        offset += 10;
-        if (offset + frameSize > bytes.length) break;
-
+      if (payloadStart < frameEnd) {
         if (frameID === "TALB" && !result.album) {
-          const encodingType = bytes[offset];
-          const rawPayload = bytes.subarray(offset + 1, offset + frameSize);
-          const defaultEnc = (encodingType === 1 || encodingType === 2) ? "utf-16le" : (encodingType === 3 ? "utf-8" : "gbk");
-          result.album = smartDecode(rawPayload, defaultEnc);
-        } else if (frameID === "USLT" && !result.lyric) {
-          const encodingType = bytes[offset];
-          const defaultEnc = (encodingType === 1 || encodingType === 2) ? "utf-16le" : (encodingType === 3 ? "utf-8" : "gbk");
-          let p = offset + 4;
-          while (p < offset + frameSize && bytes[p] !== 0) p++;
-          p++;
-          if ((encodingType === 1 || encodingType === 2) && bytes[p] === 0) p++;
-
-          if (p < offset + frameSize) {
-            result.lyric = smartDecode(bytes.subarray(p, offset + frameSize), defaultEnc);
+          const encType = bytes[payloadStart];
+          result.album = smartDecode(bytes.subarray(payloadStart + 1, frameEnd), id3EncodingName(encType));
+        } else if (frameID === "USLT" && !result.lyric && payloadStart + 4 <= frameEnd) {
+          const encType = bytes[payloadStart];
+          const p = skipId3NullTerminated(bytes, payloadStart + 4, frameEnd, encType);
+          if (p < frameEnd) {
+            result.lyric = smartDecode(bytes.subarray(p, frameEnd), id3EncodingName(encType));
+          }
+        } else if (frameID === "TXXX" && !result.lyric && !txxxLyric && payloadStart + 1 < frameEnd) {
+          const encType = bytes[payloadStart];
+          const encName = id3EncodingName(encType);
+          const valStart = skipId3NullTerminated(bytes, payloadStart + 1, frameEnd, encType);
+          const descEnd = (encType === 1 || encType === 2) ? Math.max(payloadStart + 1, valStart - 2) : Math.max(payloadStart + 1, valStart - 1);
+          const desc = smartDecode(bytes.subarray(payloadStart + 1, descEnd), encName);
+          if (/^(lyrics|unsyncedlyrics|lyric)$/i.test(desc) && valStart < frameEnd) {
+            txxxLyric = smartDecode(bytes.subarray(valStart, frameEnd), encName);
           }
         }
-        offset += frameSize;
       }
-      return result;
+      offset = frameEnd;
     }
+  }
 
-    for (let i = 0; i < bytes.length - 8; i++) {
-      if (bytes[i] === 0xA9 && bytes[i + 1] === 0x6C && bytes[i + 2] === 0x79 && bytes[i + 3] === 0x72) {
-        let p = i + 4;
-        if (p + 16 <= bytes.length) {
-          const dataLen = view.getUint32(p, false);
-          if (smartDecode(bytes.subarray(p + 4, p + 8), "ascii") === "data" && dataLen > 16) {
-            result.lyric = smartDecode(bytes.subarray(p + 16, p + dataLen), "utf-8");
-          }
-        }
+  if (!result.lyric && txxxLyric) result.lyric = txxxLyric;
+  if (!result.lyric && fullTagEnd > bytes.length) {
+    result.needMoreHeadBytes = Math.min(HEAD_MAX_BYTES, fullTagEnd);
+  }
+}
+
+function parseFlacBlocks(bytes, view, flacPos, result) {
+  let offset = flacPos + 4;
+  while (offset + 4 <= bytes.length) {
+    const isLast = (bytes[offset] & 0x80) !== 0;
+    const type = bytes[offset] & 0x7F;
+    const len = (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3];
+    offset += 4;
+    if (offset + len > bytes.length) {
+      if (!result.lyric) {
+        result.needMoreHeadBytes = Math.min(HEAD_MAX_BYTES, offset + len + 65536);
       }
-      if (bytes[i] === 0xA9 && bytes[i + 1] === 0x61 && bytes[i + 2] === 0x6C && bytes[i + 3] === 0x62) {
-        let p = i + 4;
-        if (p + 16 <= bytes.length) {
-          const dataLen = view.getUint32(p, false);
-          if (smartDecode(bytes.subarray(p + 4, p + 8), "ascii") === "data" && dataLen > 16) {
-            result.album = smartDecode(bytes.subarray(p + 16, p + dataLen), "utf-8");
-          }
+      break;
+    }
+    if (type === 4) {
+      extractVorbisComments(bytes, view, offset, offset + len, result);
+    }
+    offset += len;
+    if (isLast) break;
+  }
+}
+
+// Ogg（支持 Vorbis 与 Opus，并按 OggS 分页重组跨页 Comment 包）
+function parseOggPackets(bytes, view, result) {
+  let pos = 0;
+  let packets = [];
+  let curChunks = [];
+  let curLen = 0;
+  let truncated = false;
+
+  while (pos + 27 <= bytes.length && packets.length < 2) {
+    if (bytes[pos] !== 0x4F || bytes[pos + 1] !== 0x67 || bytes[pos + 2] !== 0x67 || bytes[pos + 3] !== 0x53) break;
+    const numSegs = bytes[pos + 26];
+    const headerLen = 27 + numSegs;
+    if (pos + headerLen > bytes.length) { truncated = true; break; }
+    let payloadPos = pos + headerLen;
+    let pagePayloadLen = 0;
+    for (let s = 0; s < numSegs; s++) pagePayloadLen += bytes[pos + 27 + s];
+    if (payloadPos + pagePayloadLen > bytes.length) { truncated = true; break; }
+
+    for (let s = 0; s < numSegs; s++) {
+      const segLen = bytes[pos + 27 + s];
+      if (segLen > 0) {
+        curChunks.push(bytes.subarray(payloadPos, payloadPos + segLen));
+        curLen += segLen;
+        payloadPos += segLen;
+      }
+      if (segLen < 255) {
+        const pkt = new Uint8Array(curLen);
+        let off = 0;
+        for (let ci = 0; ci < curChunks.length; ci++) {
+          pkt.set(curChunks[ci], off);
+          off += curChunks[ci].length;
         }
+        packets.push(pkt);
+        curChunks = [];
+        curLen = 0;
+        if (packets.length >= 2) break;
       }
     }
+    pos = pos + headerLen + pagePayloadLen;
+  }
 
-    if (smartDecode(bytes.subarray(0, 8), "ascii") === "APETAGEX") {
-      let p = 32;
-      while (p + 8 <= bytes.length) {
+  if (packets.length >= 2) {
+    const pkt = packets[1];
+    const pktView = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
+    // Ogg Vorbis: 0x03 + "vorbis"
+    if (pkt.length > 7 && pkt[0] === 0x03 && readAscii(pkt, 1, 6) === "vorbis") {
+      extractVorbisComments(pkt, pktView, 7, pkt.length, result);
+      return;
+    }
+    // Ogg Opus: "OpusTags"
+    if (pkt.length > 8 && readAscii(pkt, 0, 8) === "OpusTags") {
+      extractVorbisComments(pkt, pktView, 8, pkt.length, result);
+      return;
+    }
+  }
+
+  if (truncated && !result.lyric) {
+    result.needMoreHeadBytes = Math.min(HEAD_MAX_BYTES, Math.max(bytes.length * 2, 1048576));
+  }
+}
+
+// MP4 / M4A：按 Atom 盒树解析 moov -> udta -> meta -> ilst -> ©lyr / ©alb
+function parseMp4Ilst(bytes, view, start, end, result) {
+  let pos = start;
+  while (pos + 8 <= end) {
+    const size = view.getUint32(pos, false);
+    if (size < 8 || pos + size > end) break;
+    const isLyr = bytes[pos + 4] === 0xA9 && bytes[pos + 5] === 0x6C && bytes[pos + 6] === 0x79 && bytes[pos + 7] === 0x72;
+    const isAlb = bytes[pos + 4] === 0xA9 && bytes[pos + 5] === 0x61 && bytes[pos + 6] === 0x6C && bytes[pos + 7] === 0x62;
+    if ((isLyr && !result.lyric) || (isAlb && !result.album)) {
+      let child = pos + 8;
+      const itemEnd = pos + size;
+      while (child + 8 <= itemEnd) {
+        const cSize = view.getUint32(child, false);
+        if (cSize < 8 || child + cSize > itemEnd) break;
+        if (readAscii(bytes, child + 4, 4) === "data" && cSize > 16) {
+          const val = smartDecode(bytes.subarray(child + 16, child + cSize), "utf-8");
+          if (isLyr && !result.lyric) result.lyric = val;
+          else if (isAlb && !result.album) result.album = val;
+        }
+        child += cSize;
+      }
+    }
+    pos += size;
+  }
+}
+
+function parseMp4Containers(bytes, view, start, end, result, depth) {
+  if (depth > 6) return;
+  let pos = start;
+  while (pos + 8 <= end) {
+    let size = view.getUint32(pos, false);
+    const type = readAscii(bytes, pos + 4, 4);
+    let headerLen = 8;
+    if (size === 1) {
+      if (pos + 16 > end) break;
+      const hi = view.getUint32(pos + 8, false);
+      const lo = view.getUint32(pos + 12, false);
+      size = hi * 4294967296 + lo;
+      headerLen = 16;
+    } else if (size === 0) {
+      size = end - pos;
+    }
+    if (size < headerLen) break;
+    const boxEnd = pos + size;
+    if (boxEnd > end) {
+      if (type === "moov" && !result.lyric) {
+        if (boxEnd <= HEAD_MAX_BYTES) result.needMoreHeadBytes = Math.min(HEAD_MAX_BYTES, boxEnd);
+        else result.needTail = true;
+      }
+      break;
+    }
+    if (type === "ilst") {
+      parseMp4Ilst(bytes, view, pos + headerLen, boxEnd, result);
+    } else if (type === "meta") {
+      // meta 是 FullBox，前 4 字节为 version + flags
+      if (pos + headerLen + 4 < boxEnd) {
+        parseMp4Containers(bytes, view, pos + headerLen + 4, boxEnd, result, depth + 1);
+      }
+    } else if (type === "moov" || type === "udta") {
+      parseMp4Containers(bytes, view, pos + headerLen, boxEnd, result, depth + 1);
+    }
+    pos = boxEnd;
+  }
+}
+
+function parseMp4Head(bytes, view, result) {
+  let pos = 0;
+  let sawMoov = false;
+  let sawMdat = false;
+  while (pos + 8 <= bytes.length) {
+    let size = view.getUint32(pos, false);
+    const type = readAscii(bytes, pos + 4, 4);
+    let headerLen = 8;
+    if (size === 1) {
+      if (pos + 16 > bytes.length) break;
+      const hi = view.getUint32(pos + 8, false);
+      const lo = view.getUint32(pos + 12, false);
+      size = hi * 4294967296 + lo;
+      headerLen = 16;
+    } else if (size === 0) {
+      size = bytes.length - pos;
+    }
+    if (size < headerLen) break;
+    if (type === "moov") {
+      sawMoov = true;
+      if (pos + size <= bytes.length) {
+        parseMp4Containers(bytes, view, pos + headerLen, pos + size, result, 1);
+      } else if (pos + size <= HEAD_MAX_BYTES) {
+        result.needMoreHeadBytes = Math.min(HEAD_MAX_BYTES, pos + size);
+      } else {
+        result.needTail = true;
+      }
+      break;
+    }
+    if (type === "mdat") {
+      sawMdat = true;
+      if (pos + size > bytes.length) break;
+    }
+    pos += size;
+  }
+  if (!sawMoov && sawMdat) result.needTail = true;
+}
+
+// 尾部缓冲区中的 MP4 ilst 扫描（针对 moov 在文件末尾的 M4A）
+function parseMp4Tail(bytes, view, result) {
+  for (let i = 4; i + 8 <= bytes.length; i++) {
+    if (bytes[i] === 0x69 && bytes[i + 1] === 0x6C && bytes[i + 2] === 0x73 && bytes[i + 3] === 0x74) {
+      const size = view.getUint32(i - 4, false);
+      if (size >= 16 && (i - 4) + size <= bytes.length) {
+        parseMp4Ilst(bytes, view, i + 4, (i - 4) + size, result);
+        if (result.lyric && result.album) return;
+      }
+    }
+  }
+}
+
+// APEv2 标签解析（支持位于头部或尾部）
+function parseApeTag(bytes, view, result) {
+  // 扫描所有 APETAGEX 标志（APEv2 footer 位于末尾，header 位于 items 前）
+  for (let pos = bytes.length - 32; pos >= 0; pos--) {
+    if (bytes[pos] === 0x41 && bytes[pos + 1] === 0x50 && bytes[pos + 2] === 0x45 &&
+        bytes[pos + 3] === 0x54 && bytes[pos + 4] === 0x41 && bytes[pos + 5] === 0x47 &&
+        bytes[pos + 6] === 0x45 && bytes[pos + 7] === 0x58) {
+      const tagSize = view.getUint32(pos + 12, true); // 含 footer，不含 header
+      const itemCount = view.getUint32(pos + 16, true);
+      const flags = view.getUint32(pos + 20, true);
+      const isHeader = (flags & 0x20000000) !== 0;
+
+      let itemStart, itemEnd;
+      if (isHeader) {
+        itemStart = pos + 32;
+        itemEnd = Math.min(bytes.length, pos + 32 + Math.max(0, tagSize - 32));
+      } else {
+        itemEnd = pos;
+        itemStart = pos + 32 - tagSize;
+        if (itemStart < 0) continue;
+      }
+
+      let p = itemStart;
+      for (let k = 0; k < itemCount && p + 8 <= itemEnd; k++) {
         const valLen = view.getUint32(p, true);
         p += 8;
         let keyEnd = p;
-        while (keyEnd < bytes.length && bytes[keyEnd] !== 0) keyEnd++;
-        const key = smartDecode(bytes.subarray(p, keyEnd), "ascii");
+        while (keyEnd < itemEnd && bytes[keyEnd] !== 0) keyEnd++;
+        if (keyEnd >= itemEnd) break;
+        const key = readAscii(bytes, p, keyEnd - p).toLowerCase();
         p = keyEnd + 1;
-        if (p + valLen > bytes.length) break;
-
-        if (key.toLowerCase() === "lyrics") {
+        if (p + valLen > itemEnd) break;
+        if (!result.lyric && (key === "lyrics" || key === "unsyncedlyrics" || key === "lyric")) {
           result.lyric = smartDecode(bytes.subarray(p, p + valLen), "utf-8");
-        } else if (key.toLowerCase() === "album") {
+        } else if (!result.album && key === "album") {
           result.album = smartDecode(bytes.subarray(p, p + valLen), "utf-8");
         }
         p += valLen;
       }
+      if (result.lyric || result.album) return;
+    }
+  }
+}
+
+function parseEmbeddedMetadata(arrayBuffer) {
+  const result = { lyric: null, album: null, needMoreHeadBytes: 0, needTail: false };
+  try {
+    const bytes = new Uint8Array(arrayBuffer);
+    const view = new DataView(arrayBuffer);
+    if (bytes.length < 12) return result;
+
+    // 1. FLAC（兼容「ID3v2 头 + FLAC」不规范容器）
+    let flacPos = -1;
+    let hasId3Prefix = false;
+    if (readAscii(bytes, 0, 4) === "fLaC") {
+      flacPos = 0;
+    } else if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+      hasId3Prefix = true;
+      const tagSize = readSynchsafe32(bytes, 6);
+      let pos = 10 + tagSize;
+      if (bytes[5] & 0x10) pos += 10;
+      if (pos + 4 <= bytes.length && readAscii(bytes, pos, 4) === "fLaC") {
+        flacPos = pos;
+      }
     }
 
+    if (flacPos >= 0) {
+      parseFlacBlocks(bytes, view, flacPos, result);
+      // 若为 ID3v2 + FLAC 且 FLAC 未提供完整信息，再从前面的 ID3v2 补齐
+      if (hasId3Prefix && (!result.lyric || !result.album)) {
+        parseId3v2(bytes.subarray(0, flacPos), new DataView(bytes.buffer, bytes.byteOffset, flacPos), result);
+      }
+      return result;
+    }
+
+    // 2. Ogg (Vorbis / Opus)
+    if (readAscii(bytes, 0, 4) === "OggS") {
+      parseOggPackets(bytes, view, result);
+      return result;
+    }
+
+    // 3. MP3 / ID3v2
+    if (hasId3Prefix) {
+      parseId3v2(bytes, view, result);
+      return result;
+    }
+
+    // 4. MP4 / M4A
+    if (readAscii(bytes, 4, 4) === "ftyp") {
+      parseMp4Head(bytes, view, result);
+      return result;
+    }
+
+    // 5. APE (Monkey's Audio 开头为 "MAC "，标签位于文件末尾)
+    if (readAscii(bytes, 0, 4) === "MAC ") {
+      result.needTail = true;
+      return result;
+    }
+
+    // 6. 头部直接是 APETAGEX 的少数文件
+    if (readAscii(bytes, 0, 8) === "APETAGEX") {
+      parseApeTag(bytes, view, result);
+      return result;
+    }
   } catch (e) {
     console.log("[WebDAV Meta] 解析异常:", e);
+  }
+  return result;
+}
+
+function parseTailMetadata(arrayBuffer, existingResult) {
+  const result = existingResult || { lyric: null, album: null };
+  try {
+    const bytes = new Uint8Array(arrayBuffer);
+    const view = new DataView(arrayBuffer);
+    if (bytes.length < 32) return result;
+    parseApeTag(bytes, view, result);
+    if (!result.lyric || !result.album) {
+      parseMp4Tail(bytes, view, result);
+    }
+  } catch (e) {
+    console.log("[WebDAV Meta] 尾部解析异常:", e);
   }
   return result;
 }
@@ -383,14 +832,14 @@ function textScore(text) {
   if (RE_KANA.test(text)) return 4;
   if (RE_HANGUL.test(text)) return 3;
   if (RE_HAN.test(text)) return 3;
-  let latin = 0, other = 0;
+  let other = 0;
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
-    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)) latin++;
-    else if (c > 32) other++;
+    if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)) && c > 32) {
+      other++;
+    }
   }
-  if (other === 0) return 1;
-  return 2;
+  return other === 0 ? 1 : 2;
 }
 
 // 判断是否像罗马音/拼音行（LDDC 写出的罗马音是小写字母+空格/连字符/撇号）
@@ -401,7 +850,7 @@ function isLikelyRomaji(t) {
   return /^[a-z][a-z\s'’\-]*$/.test(x);
 }
 
-// 增强型 LRC：文字在标签之后，如 <00:01.00>你<00:01.50>好
+// 增强型 LRC：文字在标签之后，如 <00:01.00>你<00:01.50>好<00:02.00>
 function parseEnhancedWords(content, lineStartMs) {
   const re = /<(\d{1,3}):(\d{1,2}(?:\.\d+)?)>/g;
   const cuts = [];
@@ -412,26 +861,37 @@ function parseEnhancedWords(content, lineStartMs) {
   if (!cuts.length) return null;
   const segs = [];
   const pre = content.slice(0, cuts[0].index);
+  let tailEndMs = null;
+
   for (let i = 0; i < cuts.length; i++) {
     const startText = cuts[i].index + cuts[i].len;
     const endText = (i + 1 < cuts.length) ? cuts[i + 1].index : content.length;
-    segs.push({ ms: cuts[i].ms, text: content.slice(startText, endText) });
+    segs.push({ ms: cuts[i].ms, dur: 0, text: content.slice(startText, endText) });
   }
   if (pre) {
     if (segs.length) segs[0].text = pre + segs[0].text;
-    else segs.push({ ms: lineStartMs, text: pre });
+    else segs.push({ ms: lineStartMs, dur: 0, text: pre });
   }
-  while (segs.length && segs[segs.length - 1].text === "") segs.pop();
-  return segs.length ? segs : null;
+  while (segs.length && segs[segs.length - 1].text === "") {
+    const popped = segs.pop();
+    if (tailEndMs == null) tailEndMs = popped.ms;
+  }
+  if (!segs.length) return null;
+  return { words: segs, end: tailEndMs };
 }
 
-// KRC：文字在标签之后，如 <0,300,0>你<300,500,0>好（偏移相对行首）
+// KRC：文字在标签之后，如 <0,300,0>你<300,500,0>好（偏移相对行首，保留 dur）
 function parseKrcWords(content, lineStartMs) {
   const re = /<(\d+),(\d+),(\d+)>/g;
   const cuts = [];
   let m;
   while ((m = re.exec(content)) !== null) {
-    cuts.push({ index: m.index, len: m[0].length, offset: parseInt(m[1], 10) || 0 });
+    cuts.push({
+      index: m.index,
+      len: m[0].length,
+      offset: parseInt(m[1], 10) || 0,
+      dur: parseInt(m[2], 10) || 0
+    });
   }
   if (!cuts.length) return null;
   const segs = [];
@@ -439,36 +899,46 @@ function parseKrcWords(content, lineStartMs) {
   for (let i = 0; i < cuts.length; i++) {
     const startText = cuts[i].index + cuts[i].len;
     const endText = (i + 1 < cuts.length) ? cuts[i + 1].index : content.length;
-    segs.push({ ms: lineStartMs + cuts[i].offset, text: content.slice(startText, endText) });
+    segs.push({ ms: lineStartMs + cuts[i].offset, dur: cuts[i].dur, text: content.slice(startText, endText) });
   }
   if (pre) {
     if (segs.length) segs[0].text = pre + segs[0].text;
-    else segs.push({ ms: lineStartMs, text: pre });
+    else segs.push({ ms: lineStartMs, dur: 0, text: pre });
   }
   while (segs.length && segs[segs.length - 1].text === "") segs.pop();
   return segs.length ? segs : null;
 }
 
-// QRC：文字在标签之前，如 你(0,300)好(300,500)（偏移相对行首）
+// QRC：文字在标签之前，如 你(12340,300)好(12640,500) 或相对偏移 你(0,300)好(300,500)
 function parseQrcWords(content, lineStartMs) {
   const re = /\((\d+),(\d+)\)/g;
   const cuts = [];
   let m;
   while ((m = re.exec(content)) !== null) {
-    cuts.push({ index: m.index, len: m[0].length, offset: parseInt(m[1], 10) || 0 });
+    cuts.push({
+      index: m.index,
+      len: m[0].length,
+      val: parseInt(m[1], 10) || 0,
+      dur: parseInt(m[2], 10) || 0
+    });
   }
   if (!cuts.length) return null;
+
+  // 标准 QQ 音乐 QRC 中 (start,dur) 的 start 为绝对毫秒；少数工具导出为相对行首偏移，自动判定
+  const isAbsolute = lineStartMs > 0 && cuts[0].val >= Math.max(0, lineStartMs - 50);
+
   const segs = [];
   let prevEnd = 0;
   for (let i = 0; i < cuts.length; i++) {
     const txt = content.slice(prevEnd, cuts[i].index);
-    segs.push({ ms: lineStartMs + cuts[i].offset, text: txt });
+    const ms = isAbsolute ? cuts[i].val : (lineStartMs + cuts[i].val);
+    segs.push({ ms: ms, dur: cuts[i].dur, text: txt });
     prevEnd = cuts[i].index + cuts[i].len;
   }
   const tail = content.slice(prevEnd);
   if (tail) {
     if (segs.length) segs[segs.length - 1].text += tail;
-    else segs.push({ ms: lineStartMs, text: tail });
+    else segs.push({ ms: lineStartMs, dur: 0, text: tail });
   }
   while (segs.length && segs[0].text === "") segs.shift();
   return segs.length ? segs : null;
@@ -476,12 +946,19 @@ function parseQrcWords(content, lineStartMs) {
 
 function cleanLyricText(t) {
   if (!t) return "";
-  let s = t;
-  s = s.replace(/<\d{1,3}:\d{1,2}(?:\.\d+)?>/g, "");
-  s = s.replace(/<\d+,\d+,\d+>/g, "");
-  s = s.replace(/\(\d+,\d+\)/g, "");
-  s = s.replace(/\[\d{1,3}:\d{1,2}(?:\.\d+)?\]/g, "");
-  return s.trim();
+  return t
+    .replace(/<\d{1,3}:\d{1,2}(?:\.\d+)?>/g, "")
+    .replace(/<\d+,\d+,\d+>/g, "")
+    .replace(/\(\d+,\d+\)/g, "")
+    .replace(/\[\d{1,3}:\d{1,2}(?:\.\d+)?\]/g, "")
+    .trim();
+}
+
+function cloneShiftedWords(words, deltaMs) {
+  if (!words) return null;
+  return words.map(function (w) {
+    return { ms: w.ms + deltaMs, dur: w.dur || 0, text: w.text };
+  });
 }
 
 // 解析一行，返回 [{ms, text, words, end}] 或 null
@@ -518,16 +995,16 @@ function parseLyricLine(line) {
   if (!tags.length) {
     // 没有方括号时间，但可能是整行 <mm:ss> 逐字
     if (/<\d{1,3}:\d{1,2}(?:\.\d+)?>/.test(line)) {
-      const w0 = parseEnhancedWords(line, 0);
-      if (w0 && w0.length) {
-        const txt0 = w0.map(function (w) { return w.text; }).join("");
-        if (txt0) return [{ ms: w0[0].ms, text: txt0, words: w0, end: null }];
+      const enh0 = parseEnhancedWords(line, 0);
+      if (enh0 && enh0.words && enh0.words.length) {
+        const txt0 = enh0.words.map(function (w) { return w.text; }).join("");
+        if (txt0) return [{ ms: enh0.words[0].ms, text: txt0, words: enh0.words, end: enh0.end }];
       }
     }
     return null;
   }
 
-  // 判断是否为"行内逐字"：[00:00.00]桃[00:00.04]花…（标签之间夹着文字）
+  // 判断是否为“行内逐字”：[00:00.00]桃[00:00.04]花…[00:00.80]
   let inline = false;
   for (let i = 1; i < tags.length; i++) {
     const between = line.slice(tags[i - 1].index + tags[i - 1].len, tags[i].index);
@@ -536,31 +1013,51 @@ function parseLyricLine(line) {
 
   if (inline) {
     const segs = [];
+    let tailEndMs = null;
     for (let i = 0; i < tags.length; i++) {
       const startText = tags[i].index + tags[i].len;
       const endText = (i + 1 < tags.length) ? tags[i + 1].index : line.length;
-      const txt = line.slice(startText, endText).replace(/<[^>]+>/g, "");
-      if (txt === "") continue;
-      segs.push({ ms: tags[i].ms, text: txt });
+      const txt = line.slice(startText, endText).replace(/<\d{1,3}:\d{1,2}(?:\.\d+)?>/g, "");
+      if (txt === "") {
+        if (i === tags.length - 1 && segs.length) tailEndMs = tags[i].ms;
+        continue;
+      }
+      segs.push({ ms: tags[i].ms, dur: 0, text: txt });
     }
     if (!segs.length) return null;
     const text = segs.map(function (x) { return x.text; }).join("");
     if (!text.trim()) return null;
-    return [{ ms: segs[0].ms, text: text, words: segs.length > 1 ? segs : null, end: null }];
+    return [{
+      ms: segs[0].ms,
+      text: text,
+      words: segs.length > 1 ? segs : null,
+      end: tailEndMs != null && tailEndMs >= segs[0].ms ? tailEndMs : null
+    }];
   }
 
   // 行首连续多个标签 => 同一句在多个时间点重复
   const starts = tags.map(function (t) { return t.ms; });
   const last = tags[tags.length - 1];
-  let rest = line.slice(last.index + last.len);
+  const rest = line.slice(last.index + last.len);
   let words = null;
+  let enhEnd = null;
   if (/<\d{1,3}:\d{1,2}(?:\.\d+)?>/.test(rest)) {
-    words = parseEnhancedWords(rest, starts[0]);
+    const enh = parseEnhancedWords(rest, starts[0]);
+    if (enh) {
+      words = enh.words;
+      enhEnd = enh.end;
+    }
   }
-  let text = words ? words.map(function (w) { return w.text; }).join("") : cleanLyricText(rest);
+  const text = words ? words.map(function (w) { return w.text; }).join("") : cleanLyricText(rest);
   if (!text) return null;
+
   const parts = [];
-  for (let i = 0; i < starts.length; i++) parts.push({ ms: starts[i], text: text, words: words, end: null });
+  for (let i = 0; i < starts.length; i++) {
+    const delta = starts[i] - starts[0];
+    const clonedWords = words ? (i === 0 ? words : cloneShiftedWords(words, delta)) : null;
+    const partEnd = (enhEnd != null && enhEnd >= starts[0]) ? (enhEnd + delta) : null;
+    parts.push({ ms: starts[i], text: text, words: clonedWords, end: partEnd });
+  }
   return parts;
 }
 
@@ -569,23 +1066,39 @@ function buildFragments(rec) {
   if (!ws || !ws.length || ws.length > 300) return null;
   const frags = [];
   let prev = -1;
+  const hasLineEnd = rec.end != null && isFinite(rec.end) && rec.end >= rec.adj;
+
   for (let i = 0; i < ws.length; i++) {
     const w = ws[i];
     if (typeof w.text !== "string") return null;
     let st = Math.round(w.adj);
     if (!isFinite(st)) return null;
     if (st < rec.adj) st = rec.adj;
-    if (rec.end && st > rec.end) st = rec.end;
-    if (st < prev) return null;
-    prev = st;
-    frags.push({ start: st, text: w.text });
-  }
-  for (let i = 0; i < frags.length; i++) {
-    if (i + 1 < frags.length && frags[i + 1].start >= frags[i].start) {
-      frags[i].end = frags[i + 1].start;
-    } else if (rec.end && frags[i].start <= rec.end) {
-      frags[i].end = rec.end;
+    if (hasLineEnd && st > rec.end) st = rec.end;
+    if (st < prev) {
+      // 容忍微小时间抖动（<=50ms），避免因源歌词个别字微倒退导致整行丧失逐字高亮
+      if (prev - st <= 50) st = prev;
+      else return null;
     }
+    prev = st;
+    frags.push({ start: st, text: w.text, _dur: w.dur || 0 });
+  }
+
+  for (let i = 0; i < frags.length; i++) {
+    const f = frags[i];
+    const nextStart = (i + 1 < frags.length) ? frags[i + 1].start : null;
+    let fEnd = null;
+    if (f._dur > 0) {
+      fEnd = f.start + Math.round(f._dur);
+      if (nextStart != null && fEnd > nextStart) fEnd = nextStart;
+      if (hasLineEnd && fEnd > rec.end) fEnd = rec.end;
+    } else if (nextStart != null && nextStart >= f.start) {
+      fEnd = nextStart;
+    } else if (hasLineEnd && rec.end >= f.start) {
+      fEnd = rec.end;
+    }
+    delete f._dur;
+    if (fEnd != null && fEnd >= f.start) f.end = fEnd;
   }
   return frags;
 }
@@ -601,7 +1114,6 @@ function isCompactToken(text) {
   if (!s) return false;
   return tokenLen(s) <= 1;
 }
-// 形如 "Yorushika)" "(" 这类拉丁/符号碎片，可并入正在重排的竖排行
 function isLatinFragment(text) {
   const s = (text || "").trim();
   if (!s) return false;
@@ -610,7 +1122,6 @@ function isLatinFragment(text) {
   return /[A-Za-z]/.test(s);
 }
 
-// 把"每个字占一行"的竖排歌词重排成一行一句，并把每字时间作为逐字片段
 function reconstructVerticalLines(records) {
   if (!records || records.length < 4) return records;
   const out = [];
@@ -639,7 +1150,7 @@ function reconstructVerticalLines(records) {
       if (lastAdj !== null && rec.adj - lastAdj > MAX_GAP) break;
       const n = tokenLen(rec.text);
       if (frags.length > 0 && curLen + n > MAX_CHARS) break;
-      frags.push({ ms: rec.ms, adj: rec.adj, text: rec.text });
+      frags.push({ ms: rec.ms, adj: rec.adj, dur: 0, text: rec.text });
       curText += rec.text;
       curLen += n;
       lastAdj = rec.adj;
@@ -648,7 +1159,7 @@ function reconstructVerticalLines(records) {
     }
 
     if (compactCount >= 4 && frags.length >= compactCount) {
-      out.push({ ms: frags[0].ms, adj: frags[0].adj, text: curText, words: frags, end: null });
+      out.push({ ms: frags[0].ms, adj: frags[0].adj, ridx: records[i].ridx, text: curText, words: frags, end: null });
       i = j;
     } else {
       out.push(records[i]);
@@ -658,16 +1169,38 @@ function reconstructVerticalLines(records) {
   return out.length ? out : records;
 }
 
-function processLyric(raw, userOffsetSetting) {
-  if (!raw) return { rawLrc: "", translation: "", lines: undefined };
+function stripLrcMetaLines(text) {
+  return text.split("\n").filter(function (l) {
+    const t = l.trim();
+    if (!t) return false;
+    return !/^\[(ti|ar|al|by|tool|hash|re|ve|length|kana|language|offset|id|au|sign|total|qq)\s*[:：]/i.test(t);
+  }).join("\n").trim();
+}
 
-  let text = String(raw).replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/[\u0085\u2028\u2029\u200B]/g, "").replace(/<br\s*\/?>/gi, "").replace(/\u00A0/g, " ");
+function stripLrcTimestamps(rawLrc) {
+  if (!rawLrc) return "";
+  return rawLrc
+    .replace(/\[\d{1,3}:\d{1,2}(?:\.\d+)?\]/g, "")
+    .replace(/\n{2,}/g, "\n")
+    .trim();
+}
+
+function processLyric(raw, userOffsetSetting, includeStructured) {
+  if (!raw) return { rawLrc: "" };
+  const wantStructured = (includeStructured !== undefined) ? !!includeStructured : isStructuredLyricSupported();
+
+  const text = String(raw)
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/[\u0085\u2028\u2029\u200B]/g, "")
+    .replace(/<br\s*\/?>/gi, "")
+    .replace(/\u00A0/g, " ");
 
   let baseOffset = 0;
   const offM = text.match(/\[offset\s*:\s*([+-]?\d+)\]/i);
   if (offM) baseOffset = parseInt(offM[1], 10) || 0;
   const user = parseInt(userOffsetSetting, 10) || 0;
-  const finalOffset = -baseOffset - user; // [offset:] 按标准(正值=歌词提前)；全局 offset 正数=提前
+  const finalOffset = -baseOffset - user; // [offset:] 标准正值=提前；全局 offset 正数=提前
 
   const physLines = text.split("\n");
   let records = [];
@@ -680,8 +1213,17 @@ function processLyric(raw, userOffsetSetting) {
     if (!parsed) continue;
     for (let k = 0; k < parsed.length; k++) {
       const p = parsed[k];
-      if (p && p.text) { p.ridx = records.length; records.push(p); }
+      if (p && p.text) {
+        p.ridx = records.length;
+        records.push(p);
+      }
     }
+  }
+
+  // 无时间轴的纯文本歌词：按协议直接通过 rawLrc 返回，不生成 lines
+  if (records.length === 0) {
+    const plain = stripLrcMetaLines(text);
+    return { rawLrc: plain };
   }
 
   for (let i = 0; i < records.length; i++) {
@@ -695,42 +1237,62 @@ function processLyric(raw, userOffsetSetting) {
     }
   }
 
-  // LDDC 会把罗马音行的时间写成「上一句的结束时间」，这里按文件顺序把它归位到同一句的起始时间
-  let hasKanaAny = false;
+  // LDDC 会把罗马音行的时间写成「上一句的结束时间」：
+  // 仅当整首歌确实存在成规模的罗马音伴随行（而非日文歌中偶发的英文句）时才归位
+  let kanaCount = 0;
+  let romajiAfterNonRomaji = 0;
   for (let i = 0; i < records.length; i++) {
-    if (RE_KANA.test(records[i].text)) { hasKanaAny = true; break; }
+    if (RE_KANA.test(records[i].text)) kanaCount++;
+    if (i > 0 && isLikelyRomaji(records[i].text) && !isLikelyRomaji(records[i - 1].text)) {
+      const gap = records[i].adj - records[i - 1].adj;
+      if (gap >= 0 && gap <= 12000) romajiAfterNonRomaji++;
+    }
   }
-  if (hasKanaAny) {
+  if (kanaCount >= 3 && romajiAfterNonRomaji >= 3 && romajiAfterNonRomaji >= kanaCount * 0.25) {
     let lastStart = null;
     for (let i = 0; i < records.length; i++) {
       const r = records[i];
-      if (isLikelyRomaji(r.text)) {
-        if (lastStart != null) r.adj = lastStart;
+      if (isLikelyRomaji(r.text) && !(r.words && r.words.length)) {
+        if (lastStart != null && r.adj >= lastStart && r.adj - lastStart <= 12000) {
+          r.adj = lastStart;
+        }
         continue;
       }
       lastStart = r.adj;
     }
   }
 
-  // 修复 LDDC 行内逐字双语格式的「译文错位」：这类文件把译文行写在「下一句原文开始前 10ms」，
-  // 按时间分组时会被归到下一句，导致原文/译文整体错位。检测到这种模式后，把译文行归回上一句原文。
+  // 修复 LDDC 行内逐字双语格式的「译文错位」：译文行落在下一句原文前 1~60ms 时归回上一句
   {
     const hasWordsAny = records.some(function (r) { return r.words && r.words.length; });
     if (hasWordsAny) {
       let shifted = 0;
-      for (let i = 0; i < records.length - 1; i++) {
-        const cur = records[i], nxt = records[i + 1];
-        if (!(cur.words && cur.words.length) && nxt.words && nxt.words.length) {
-          const g = nxt.adj - cur.adj;
-          if (g > 0 && g <= 60) shifted++;
+      let wordLines = 0;
+      for (let i = 0; i < records.length; i++) {
+        if (records[i].words && records[i].words.length) wordLines++;
+        if (i < records.length - 1) {
+          const cur = records[i], nxt = records[i + 1];
+          if (!(cur.words && cur.words.length) && nxt.words && nxt.words.length) {
+            const g = nxt.adj - cur.adj;
+            if (g > 0 && g <= 60) shifted++;
+          }
         }
       }
-      if (shifted >= 3) {
+      if (shifted >= 3 || (shifted >= 2 && wordLines <= 4)) {
         let lastWordsStart = null;
         for (let i = 0; i < records.length; i++) {
           const cur = records[i];
-          if (cur.words && cur.words.length) { lastWordsStart = cur.adj; continue; }
-          if (lastWordsStart != null) cur.adj = lastWordsStart;
+          if (cur.words && cur.words.length) {
+            lastWordsStart = cur.adj;
+            continue;
+          }
+          if (lastWordsStart == null) continue;
+          const nxt = i + 1 < records.length ? records[i + 1] : null;
+          const isShiftedBeforeNext = nxt && nxt.words && nxt.words.length && (nxt.adj - cur.adj > 0) && (nxt.adj - cur.adj <= 60);
+          const isTrailingAfterLast = !nxt && cur.adj >= lastWordsStart && (cur.adj - lastWordsStart <= 15000);
+          if (isShiftedBeforeNext || isTrailingAfterLast) {
+            cur.adj = lastWordsStart;
+          }
         }
       }
     }
@@ -739,7 +1301,7 @@ function processLyric(raw, userOffsetSetting) {
   records.sort(function (a, b) { return a.adj - b.adj || (a.ridx || 0) - (b.ridx || 0); });
   records = reconstructVerticalLines(records);
 
-  // 按时间聚组（同句的原文/译文落在同一组）
+  // 按时间聚组（同句的原文/译文/罗马音落在同一组）
   const groups = [];
   for (let i = 0; i < records.length; i++) {
     const rec = records[i];
@@ -752,25 +1314,36 @@ function processLyric(raw, userOffsetSetting) {
     }
   }
 
-  const entries = []; // { orig, trans, rom }
+  const entries = [];
   for (let gi = 0; gi < groups.length; gi++) {
     const g = groups[gi];
     const uniq = [];
     const seen = {};
     for (let k = 0; k < g.length; k++) {
-      if (!seen[g[k].text]) { seen[g[k].text] = 1; uniq.push(g[k]); }
+      if (!seen[g[k].text]) {
+        seen[g[k].text] = 1;
+        uniq.push(g[k]);
+      }
     }
     if (uniq.length === 1) {
       entries.push({ orig: uniq[0], trans: "", rom: "" });
     } else {
-      // 原文取「文件里先出现的那行」：双语 LRC 通例是原文在前、译文在后（中/英/日皆适用）
-      const best = 0;
+      // 组内优先选择带逐字时间轴的行；若同有或同无，按原始文件行序 ridx 选最先出现的一行（避免 5ms 抖动误选译文）
+      let best = 0;
+      for (let k = 1; k < uniq.length; k++) {
+        const curHasW = !!(uniq[k].words && uniq[k].words.length);
+        const bestHasW = !!(uniq[best].words && uniq[best].words.length);
+        if (curHasW && !bestHasW) {
+          best = k;
+        } else if (curHasW === bestHasW && (uniq[k].ridx || 0) < (uniq[best].ridx || 0)) {
+          best = k;
+        }
+      }
       const origScore = textScore(uniq[best].text);
       const transArr = [];
       const romArr = [];
       for (let k = 0; k < uniq.length; k++) {
         if (k === best) continue;
-        // 原文为日/中/韩时，同句的纯拉丁行当作罗马音/拼音
         if (origScore >= 3 && isLikelyRomaji(uniq[k].text)) romArr.push(uniq[k].text);
         else transArr.push(uniq[k].text);
       }
@@ -790,13 +1363,16 @@ function processLyric(raw, userOffsetSetting) {
     if (o.words && o.words.length) hasWord = true;
   }
 
-  let lines;
-  if (hasWord && entries.length > 0 && entries.length <= 3000) {
-    lines = [];
+  const out = { rawLrc: rawLines.join("\n") };
+  if (transLines.length) out.translation = transLines.join("\n");
+  if (romLines.length) out.romanization = romLines.join("\n");
+
+  if (wantStructured && hasWord && entries.length > 0 && entries.length <= 3000) {
+    const lines = [];
     for (let i = 0; i < entries.length; i++) {
       const o = entries[i].orig;
       const item = { start: o.adj };
-      if (o.end != null) item.end = o.end;
+      if (o.end != null && o.end >= o.adj) item.end = o.end;
       if (o.words && o.words.length) {
         const frags = buildFragments(o);
         item.original = frags ? frags : o.text;
@@ -807,28 +1383,30 @@ function processLyric(raw, userOffsetSetting) {
       if (entries[i].rom) item.romanization = entries[i].rom;
       lines.push(item);
     }
+    if (lines.length) out.lines = lines;
   }
 
-  return {
-    rawLrc: rawLines.join("\n"),
-    translation: transLines.join("\n"),
-    romanization: romLines.join("\n"),
-    lines: lines
-  };
+  return out;
 }
 
-/* ==================== WebDAV 逻辑 ==================== */
+/* ==================== WebDAV 客户端与目录缓存 ==================== */
+
+function getAuthHeader() {
+  const userVars = getUserVars();
+  const username = userVars.username != null ? String(userVars.username) : "";
+  const password = userVars.password != null ? String(userVars.password) : "";
+  if (!username && !password) return null;
+  return "Basic " + toBase64(username + ":" + password);
+}
 
 function getClient() {
-  const userVars = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
-  const fmtRaw = String((userVars && userVars.filenameFormat) || "").trim().toLowerCase();
-  FILENAME_FORMAT = (fmtRaw === "2" || fmtRaw.indexOf("artist") === 0) ? "artist-title" : "title-artist";
-  const url = userVars.url;
-  const username = userVars.username;
-  const password = userVars.password;
-  const searchPath = userVars.searchPath;
+  const userVars = getUserVars();
+  const url = String(userVars.url || "").trim();
+  const username = userVars.username != null ? String(userVars.username) : "";
+  const password = userVars.password != null ? String(userVars.password) : "";
+  const searchPath = userVars.searchPath != null ? String(userVars.searchPath) : "";
 
-  if (!url || !username || !password) return null;
+  if (!url) return null;
 
   const configChanged = (
     cachedData.url !== url ||
@@ -838,25 +1416,31 @@ function getClient() {
   );
 
   if (configChanged || !cachedData.client) {
-    cachedData = {
-      client: null,
-      url: url,
-      username: username,
-      password: password,
-      searchPath: searchPath || null,
-      searchPathList: searchPath ? searchPath.split(",").map(function (p) { return p.trim(); }).filter(Boolean) : ["/"],
-      cacheFileList: null,
-      lastFetchTime: 0,
-      lyric: {},
-      fileMetaMap: {}
-    };
+    const parsedPaths = searchPath
+      ? searchPath.split(",").map(function (p) { return p.trim(); }).filter(Boolean).map(normalizeWebdavPath)
+      : ["/"];
+    // 去重
+    const uniquePaths = [];
+    const seenPath = {};
+    for (let i = 0; i < parsedPaths.length; i++) {
+      if (!seenPath[parsedPaths[i]]) {
+        seenPath[parsedPaths[i]] = 1;
+        uniquePaths.push(parsedPaths[i]);
+      }
+    }
+
+    cachedData = createEmptyCache();
+    cachedData.url = url;
+    cachedData.username = username;
+    cachedData.password = password;
+    cachedData.searchPath = searchPath;
+    cachedData.searchPathList = uniquePaths.length ? uniquePaths : ["/"];
 
     try {
-      cachedData.client = createClient(url, {
-        authType: AuthType.Password,
-        username: username,
-        password: password
-      });
+      const opts = (username || password)
+        ? { authType: AuthType.Password, username: username, password: password }
+        : { authType: AuthType.None };
+      cachedData.client = createClient(url, opts);
     } catch (error) {
       return null;
     }
@@ -873,7 +1457,10 @@ function makeLimiter(n) {
     while (active < n && queue.length) {
       const job = queue.shift();
       active++;
-      Promise.resolve().then(job.fn).then(function (v) { job.resolve(v); }, function (e) { job.reject(e); }).then(function () { active--; run(); });
+      Promise.resolve()
+        .then(job.fn)
+        .then(function (v) { job.resolve(v); }, function (e) { job.reject(e); })
+        .then(function () { active--; run(); });
     }
   }
   return function (fn) {
@@ -883,7 +1470,6 @@ function makeLimiter(n) {
     });
   };
 }
-const SCAN_CONCURRENCY = 4;
 const scanLimit = makeLimiter(SCAN_CONCURRENCY);
 
 function isAudioItem(item) {
@@ -891,47 +1477,67 @@ function isAudioItem(item) {
     /\.(mp3|flac|m4a|aac|wav|ogg|opus|ape|wma)$/i.test(item.filename || item.basename || "");
 }
 
-// 递归扫描：子目录并发（总并发受 scanLimit 限制）
-async function getAudioFilesFromDirectory(client, path, recursive) {
-  const out = [];
-  async function walk(p) {
-    let items = [];
-    try {
-      items = await scanLimit(function () { return client.getDirectoryContents(p); });
-    } catch (e) {
-      return;
-    }
-    const dirs = [];
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (item.type === "directory") {
-        if (recursive) dirs.push(item.filename);
-      } else if (item.type === "file" && isAudioItem(item)) {
-        out.push(item);
-      }
-    }
-    if (dirs.length) {
-      await Promise.all(dirs.map(function (d) { return walk(d); }));
-    }
-  }
-  await walk(path);
-  return out;
+function isLrcItem(item) {
+  return /\.lrc$/i.test(item.filename || item.basename || "");
 }
 
-// ---------- 排序 ----------
-function getSortMode() {
-  const v = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
-  const raw = String((v && v.sortOrder) || "").trim().toLowerCase();
-  const map = { "1": "mtime-desc", "2": "mtime-asc", "3": "name", "4": "name-desc", "5": "path" };
-  return map[raw] || raw || "mtime-desc";
-}
 function fileTimeMs(file) {
+  if (file && typeof file._mtimeMs === "number") return file._mtimeMs;
   const raw = file && (file.lastmod || file.mtime || file.modified || file.lastModified);
   if (!raw) return 0;
   if (typeof raw === "number") return raw;
   const t = Date.parse(raw);
   return isNaN(t) ? 0 : t;
 }
+
+// 递归扫描：收集音频文件并顺带索引 .lrc 旁挂文件，同时预计算 _mtimeMs
+async function getAudioFilesFromDirectory(client, path, recursive, lrcMapOut, throwOnRootError) {
+  const out = [];
+  const rootPath = normalizeWebdavPath(path);
+
+  async function walk(p, isRoot) {
+    let items = [];
+    try {
+      items = await scanLimit(function () { return client.getDirectoryContents(p); });
+    } catch (e) {
+      if (isRoot && throwOnRootError) throw e;
+      return;
+    }
+    if (!Array.isArray(items)) return;
+    const dirs = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item) continue;
+      if (item.type === "directory") {
+        if (recursive && item.filename) dirs.push(item.filename);
+      } else if (item.type === "file") {
+        if (isAudioItem(item)) {
+          item._mtimeMs = fileTimeMs(item);
+          if (item.filename) item.filename = normalizeWebdavPath(item.filename);
+          out.push(item);
+        } else if (lrcMapOut && isLrcItem(item) && item.filename) {
+          const norm = normalizeWebdavPath(item.filename);
+          lrcMapOut.set(norm.toLowerCase(), norm);
+        }
+      }
+    }
+    if (dirs.length) {
+      await Promise.all(dirs.map(function (d) { return walk(d, false); }));
+    }
+  }
+
+  await walk(rootPath, true);
+  return out;
+}
+
+// ---------- 排序 ----------
+function getSortMode() {
+  const v = getUserVars();
+  const raw = String((v && v.sortOrder) || "").trim().toLowerCase();
+  const map = { "1": "mtime-desc", "2": "mtime-asc", "3": "name", "4": "name-desc", "5": "path" };
+  return map[raw] || raw || "mtime-desc";
+}
+
 function naturalCompare(a, b) {
   const re = /(\d+)|(\D+)/g;
   const ax = String(a).match(re) || [];
@@ -949,6 +1555,7 @@ function naturalCompare(a, b) {
   }
   return ax.length - bx.length;
 }
+
 function sortFiles(files, mode) {
   const arr = (files || []).slice();
   const m = String(mode || "").toLowerCase();
@@ -958,7 +1565,6 @@ function sortFiles(files, mode) {
     arr.sort(function (a, b) { return naturalCompare(byName(a), byName(b)); });
     if (m.indexOf("desc") !== -1) arr.reverse();
   } else {
-    // mtime：默认新→旧
     arr.sort(function (a, b) { return fileTimeMs(b) - fileTimeMs(a); });
     if (m.indexOf("asc") !== -1) arr.reverse();
   }
@@ -967,18 +1573,25 @@ function sortFiles(files, mode) {
 
 // 根据目录结构生成带层级编号（1 / 1.1 / 1.1.2）的歌单列表
 function buildTreeSheets(spList, files) {
+  const roots = (spList && spList.length ? spList : ["/"]).map(normalizeWebdavPath);
+  const multiRoot = roots.length > 1;
   const out = [];
   let counter = 0;
-  (spList || ["/"]).forEach(function (rawSp) {
-    let sp = String(rawSp || "/").trim() || "/";
-    if (sp.length > 1) sp = sp.replace(/\/+$/, "");
+
+  roots.forEach(function (sp, rootIdx) {
     const prefix = sp === "/" ? "/" : sp + "/";
     const dirSet = {};
+    let hasDirectFiles = false;
+
     (files || []).forEach(function (f) {
       if (!f.filename) return;
       if (f.filename.indexOf(prefix) !== 0) return;
       const segs = f.filename.slice(prefix.length).split("/");
       segs.pop();
+      if (segs.length === 0) {
+        hasDirectFiles = true;
+        return;
+      }
       let cur = sp === "/" ? "" : sp;
       for (let i = 0; i < segs.length; i++) {
         const s = segs[i];
@@ -987,6 +1600,7 @@ function buildTreeSheets(spList, files) {
         dirSet[cur] = 1;
       }
     });
+
     const childrenMap = {};
     Object.keys(dirSet).forEach(function (dir) {
       const i = dir.lastIndexOf("/");
@@ -994,6 +1608,7 @@ function buildTreeSheets(spList, files) {
       if (!childrenMap[parent]) childrenMap[parent] = [];
       childrenMap[parent].push(dir);
     });
+
     function walk(path, numPrefix) {
       const kids = (childrenMap[path] || []).slice().sort(function (a, b) {
         return naturalCompare(a.split("/").pop(), b.split("/").pop());
@@ -1006,8 +1621,23 @@ function buildTreeSheets(spList, files) {
         walk(child, num);
       }
     }
-    walk(sp, "");
+
+    if (multiRoot) {
+      const rootNum = String(rootIdx + 1);
+      const rootName = sp === "/" ? "根目录" : sp.split("/").pop();
+      if (hasDirectFiles || Object.keys(dirSet).length > 0) {
+        out.push({ id: sp, title: rootNum + " " + rootName, order: counter++ });
+        walk(sp, rootNum);
+      }
+    } else {
+      if (hasDirectFiles) {
+        const rootName = sp === "/" ? "根目录" : sp.split("/").pop();
+        out.push({ id: sp, title: "0 " + rootName, order: counter++ });
+      }
+      walk(sp, "");
+    }
   });
+
   out.sort(function (a, b) { return a.order - b.order; });
   return out;
 }
@@ -1021,22 +1651,22 @@ function buildAlbumString(ext, size, parsedAlbum) {
 function mapFileToMusicItem(file) {
   const fullPathId = file.filename || file.basename;
   const pureName = file.basename || (file.filename ? file.filename.split("/").pop() : "unknown");
-
   const info = formatMusicInfo(pureName);
   const size = file.size || (file.data && file.data.size) || 0;
 
+  const prev = cachedData.fileMetaMap[fullPathId];
+  const parsedAlbum = (prev && prev.album) || null;
   cachedData.fileMetaMap[fullPathId] = {
     ext: info.ext,
-    size: size,
-    album: null
+    size: size || (prev && prev.size) || 0,
+    album: parsedAlbum
   };
 
   return {
     title: info.title,
     id: fullPathId,
     artist: info.artist,
-    album: buildAlbumString(info.ext, size, null),
-    platform: "WebDAV(Tag)"
+    album: buildAlbumString(info.ext, cachedData.fileMetaMap[fullPathId].size, parsedAlbum)
   };
 }
 
@@ -1048,6 +1678,7 @@ function normSearchText(s) {
   t = t.replace(/\u3000/g, " ");
   return t;
 }
+
 function stripSearchBrackets(s) {
   return normSearchText(s)
     .replace(/\([^)]*\)/g, " ")
@@ -1057,10 +1688,11 @@ function stripSearchBrackets(s) {
     .replace(/\s+/g, " ")
     .trim();
 }
+
 function buildSearchMatcher(query) {
   const q = stripSearchBrackets(query);
   if (!q) return function () { return true; };
-  const uv = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
+  const uv = getUserVars();
   const aliasRaw = String((uv && uv.searchAliases) || "");
   const groups = [];
   aliasRaw.split(/[;\n]+/).forEach(function (part) {
@@ -1076,8 +1708,10 @@ function buildSearchMatcher(query) {
     members = members.map(function (m) { return stripSearchBrackets(m); }).filter(Boolean);
     if (members.length >= 2) groups.push(members);
   });
+
   const tokens = q.split(/\s+/).filter(Boolean);
-  function expand(token) {
+  // 预计算每个 token 的别名展开列表，避免对每首歌重复计算
+  const expandedTokens = tokens.map(function (token) {
     const set = {};
     set[token] = 1;
     for (let gi = 0; gi < groups.length; gi++) {
@@ -1086,14 +1720,17 @@ function buildSearchMatcher(query) {
       for (let k = 0; k < g.length; k++) {
         if (g[k].indexOf(token) !== -1 || token.indexOf(g[k]) !== -1) { hit = true; break; }
       }
-      if (hit) { for (let k = 0; k < g.length; k++) set[g[k]] = 1; }
+      if (hit) {
+        for (let k = 0; k < g.length; k++) set[g[k]] = 1;
+      }
     }
     return Object.keys(set);
-  }
+  });
+
   return function (text) {
     const hay = normSearchText(text);
-    for (let ti = 0; ti < tokens.length; ti++) {
-      const syns = expand(tokens[ti]);
+    for (let ti = 0; ti < expandedTokens.length; ti++) {
+      const syns = expandedTokens[ti];
       let ok = false;
       for (let si = 0; si < syns.length; si++) {
         if (hay.indexOf(syns[si]) !== -1) { ok = true; break; }
@@ -1104,11 +1741,10 @@ function buildSearchMatcher(query) {
   };
 }
 
-// 统一过滤：未配置别名时用最朴素的子串匹配（与旧版行为一致，最稳）；配了别名/多词才走增强匹配
 function filterByQuery(list, query, getText) {
   const q = String(query == null ? "" : query).trim();
   if (!q) return list;
-  const uv = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
+  const uv = getUserVars();
   const aliasRaw = String((uv && uv.searchAliases) || "").trim();
   if (!aliasRaw) {
     const low = q.toLowerCase();
@@ -1123,6 +1759,17 @@ function filterByQuery(list, query, getText) {
   }
 }
 
+function paginate(list, page, size) {
+  const p = page && page > 0 ? page : 1;
+  const pageSize = size || PAGE_SIZE;
+  const start = (p - 1) * pageSize;
+  const slice = list.slice(start, start + pageSize);
+  return {
+    data: slice,
+    isEnd: start + pageSize >= list.length
+  };
+}
+
 async function ensureFileCache() {
   const client = getClient();
   if (!client) return [];
@@ -1130,168 +1777,98 @@ async function ensureFileCache() {
   const cacheExpired = now - cachedData.lastFetchTime > CACHE_TTL;
 
   if (!cachedData.cacheFileList || cachedData.cacheFileList.length === 0 || cacheExpired) {
-    const searchPaths = cachedData.searchPathList && cachedData.searchPathList.length > 0
-      ? cachedData.searchPathList
-      : ["/"];
+    if (!cachedData.fetchPromise) {
+      const cacheRef = cachedData;
+      cacheRef.fetchPromise = (async function () {
+        const searchPaths = cacheRef.searchPathList && cacheRef.searchPathList.length > 0
+          ? cacheRef.searchPathList
+          : ["/"];
+        const lrcMap = new Map();
+        const results = await Promise.allSettled(searchPaths.map(function (path) {
+          return getAudioFilesFromDirectory(client, path, true, lrcMap, true);
+        }));
 
-    const filePromises = searchPaths.map(function (path) {
-      return getAudioFilesFromDirectory(client, path, true);
-    });
+        const fulfilled = results.filter(function (r) { return r.status === "fulfilled"; });
+        if (fulfilled.length === 0 && results.length > 0) {
+          cacheRef.cacheFileList = null;
+          cacheRef.lastFetchTime = 0;
+          throw results[0].reason || new Error("WebDAV 目录扫描失败");
+        }
 
-    try {
-      const results = await Promise.allSettled(filePromises);
-      const list = results
-        .filter(function (r) { return r.status === "fulfilled"; })
-        .reduce(function (acc, r) { return acc.concat(r.value); }, []);
-      if (list.length === 0) {
-        cachedData.cacheFileList = [];
-        cachedData.lastFetchTime = 0;
-        cachedData.sortedMode = null;
-        cachedData.treeCache = null;
-      } else {
-        cachedData.cacheFileList = list;
-        cachedData.lastFetchTime = now;
-        cachedData.sortedMode = null;
-        cachedData.treeCache = null;
-      }
-    } catch (error) {
-      cachedData.cacheFileList = [];
+        const list = fulfilled.reduce(function (acc, r) { return acc.concat(r.value); }, []);
+        cacheRef.lrcMap = lrcMap;
+        cacheRef.sortedMode = null;
+        cacheRef.treeCache = null;
+        if (list.length === 0) {
+          cacheRef.cacheFileList = [];
+          cacheRef.lastFetchTime = 0;
+        } else {
+          cacheRef.cacheFileList = list;
+          cacheRef.lastFetchTime = Date.now();
+        }
+        return cacheRef.cacheFileList;
+      })();
+      cacheRef.fetchPromise.then(
+        function () { cacheRef.fetchPromise = null; },
+        function () { cacheRef.fetchPromise = null; }
+      );
     }
+    await cachedData.fetchPromise;
   }
 
-  const __mode = getSortMode();
-  if (cachedData.sortedMode !== __mode || !cachedData.sortedMode) {
-    cachedData.cacheFileList = sortFiles(cachedData.cacheFileList || [], __mode);
-    cachedData.sortedMode = __mode;
+  const mode = getSortMode();
+  if (cachedData.sortedMode !== mode || !cachedData.sortedMode) {
+    cachedData.cacheFileList = sortFiles(cachedData.cacheFileList || [], mode);
+    cachedData.sortedMode = mode;
     cachedData.treeCache = null;
   }
-  return cachedData.cacheFileList;
+  return cachedData.cacheFileList || [];
 }
 
-async function searchMusic(query) {
-  await ensureFileCache();
-
-  if (!query || query.trim() === "") {
-    return { isEnd: true, data: (cachedData.cacheFileList || []).map(mapFileToMusicItem) };
+function isPathWithinSearchPaths(folderPath) {
+  const norm = normalizeWebdavPath(folderPath);
+  const spList = cachedData.searchPathList || ["/"];
+  for (let i = 0; i < spList.length; i++) {
+    const sp = normalizeWebdavPath(spList[i]);
+    if (sp === "/" || norm === sp || norm.indexOf(sp + "/") === 0) return true;
   }
-
-  const filteredFiles = filterByQuery(cachedData.cacheFileList || [], query, function (file) { return file.filename || ""; })
-    .map(mapFileToMusicItem);
-
-  return { isEnd: true, data: filteredFiles };
+  return false;
 }
 
-const TOP_PAGE_SIZE = 100;
-
-function shuffleArray(arr) {
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    const t = arr[i]; arr[i] = arr[j]; arr[j] = t;
-  }
-  return arr;
-}
-
-// 伴奏 / 纯音乐 / inst 判定（随机播放时排除）
-const INST_RE = /(伴奏|纯音乐|无人声|伴唱|instrumental|off\s*vocal|karaoke|カラオケ|インスト)|(^|[^a-z])inst([^a-z]|$)/i;
-function isInstrumental(name) {
-  return INST_RE.test(String(name || ""));
-}
-
-// 排行榜：提供 全部歌曲 / 随机100 / 各路径 入口
-async function getTopLists() {
-  getClient();
-  const spList = cachedData.searchPathList && cachedData.searchPathList.length ? cachedData.searchPathList : ["/"];
-  const data = [
-    { id: "@recent", title: "最近添加", mode: "recent", artist: "WebDAV(Tag)" },
-    { id: "@random", title: "随机 100", mode: "random", artist: "WebDAV(Tag)" }
-  ];
-  spList.forEach(function (p) {
-    data.push({ id: p, title: p, mode: "path", artist: "WebDAV(Tag)" });
+function filterCachedFolderFiles(files, folderPath, recursive) {
+  const norm = normalizeWebdavPath(folderPath);
+  const prefix = norm === "/" ? "/" : norm + "/";
+  return (files || []).filter(function (f) {
+    if (!f.filename) return false;
+    if (f.filename.indexOf(prefix) !== 0) return false;
+    if (recursive) return true;
+    const rest = f.filename.slice(prefix.length);
+    return rest.indexOf("/") === -1;
   });
-  return [{ title: "WebDAV(Tag)", data: data }];
 }
 
-async function getFolderSongs(itemId, recursive) {
+async function getFolderFiles(folderId, recursive) {
   const client = getClient();
-  if (!client || !itemId) return [];
+  if (!client || !folderId) return [];
+  const norm = normalizeWebdavPath(folderId);
+
+  // 优先复用目录缓存，避免每次打开歌单/专辑或翻页都重新扫描 WebDAV
+  if (isPathWithinSearchPaths(norm)) {
+    try {
+      const all = await ensureFileCache();
+      return filterCachedFolderFiles(all, norm, recursive);
+    } catch (e) {
+      // 回退直接请求单目录
+    }
+  }
   try {
-    const fileItems = sortFiles(await getAudioFilesFromDirectory(client, itemId, recursive), getSortMode());
-    return fileItems.map(mapFileToMusicItem);
+    return sortFiles(await getAudioFilesFromDirectory(client, norm, recursive, null, false), getSortMode());
   } catch (error) {
     return [];
   }
 }
 
-// 排行榜详情：全部/最近添加/随机100/指定路径，分页每页 100
-async function getTopListDetail(topListItem, page) {
-  page = page && page > 0 ? page : 1;
-  if (!topListItem || !topListItem.id) return { musicList: [], isEnd: true };
-
-  let mode = topListItem.mode || "";
-  const id = topListItem.id;
-  if (!mode && id.charAt(0) === "@") mode = id.slice(1);
-  if (!mode) mode = "path";
-
-  const start = (page - 1) * TOP_PAGE_SIZE;
-
-  if (mode === "all" || mode === "recent" || mode === "random") {
-    await ensureFileCache();
-    if (mode === "random") {
-      const pool = (cachedData.cacheFileList || []).filter(function (f) {
-        return !isInstrumental(f.filename || f.basename);
-      });
-      const files = shuffleArray(pool.slice());
-      const slice = files.slice(0, TOP_PAGE_SIZE).map(mapFileToMusicItem);
-      return { musicList: slice, isEnd: true };
-    }
-    const files = (cachedData.cacheFileList || []).slice();
-    if (mode === "recent") files.sort(function (a, b) { return fileTimeMs(b) - fileTimeMs(a); });
-    const total = files.length;
-    const slice = files.slice(start, start + TOP_PAGE_SIZE).map(mapFileToMusicItem);
-    return { musicList: slice, isEnd: start + TOP_PAGE_SIZE >= total };
-  }
-
-  // 指定路径：递归列出并按排序，分页
-  const client = getClient();
-  if (!client) return { musicList: [], isEnd: true };
-  try {
-    const files = sortFiles(await getAudioFilesFromDirectory(client, id, true), getSortMode());
-    const total = files.length;
-    const slice = files.slice(start, start + TOP_PAGE_SIZE).map(mapFileToMusicItem);
-    return { musicList: slice, isEnd: start + TOP_PAGE_SIZE >= total };
-  } catch (e) {
-    return { musicList: [], isEnd: true };
-  }
-}
-
-// 歌单：递归包含子目录
-async function getPlaylistInfo(playlistItem) {
-  if (!playlistItem || !playlistItem.id) return { musicList: [] };
-  return { musicList: await getFolderSongs(playlistItem.id, true) };
-}
-
-// 专辑：只列该文件夹直属歌曲（不含子目录）
-async function getAlbumInfo(albumItem) {
-  if (!albumItem || !albumItem.id) return { musicList: [] };
-  return { musicList: await getFolderSongs(albumItem.id, false) };
-}
-
-function getMediaSource(musicItem) {
-  const client = getClient();
-  if (!client || !musicItem || !musicItem.id) return null;
-
-  try {
-    const url = client.getFileDownloadLink(musicItem.id);
-    const userVars = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
-    const headers = {};
-    if (userVars.username != null && userVars.password != null) {
-      headers["Authorization"] = "Basic " + toBase64(userVars.username + ":" + userVars.password);
-    }
-    return { url: url, headers: headers };
-  } catch (error) {
-    return null;
-  }
-}
+/* ==================== HTTP 拉取（自适应 Range / 超时 / 防无效重试） ==================== */
 
 function toArrayBuffer(d) {
   if (!d) return null;
@@ -1307,7 +1884,11 @@ function normalizeUrl(u) {
   }
 }
 
-// 服务器不支持 Range（返回 200 全文件）时，流式只读前 limit 字节并取消，避免下载整首导致取词超时
+function isTerminalHttpStatus(status) {
+  return status === 401 || status === 403 || status === 404 || status === 410 || status === 416;
+}
+
+// 服务器不支持 Range（返回 200 全文件）时，流式只读前 limit 字节并取消
 async function readCappedBody(res, limit) {
   try {
     if (!res || !res.body || typeof res.body.getReader !== "function") return null;
@@ -1338,9 +1919,60 @@ async function readCappedBody(res, limit) {
   }
 }
 
-// 取文件头部字节：fetch 优先，失败/不可用则 axios；并对非 ASCII/含空格的 URL 自动编码重试
-async function httpGetHeadBuffer(url, headers) {
-  lastHttpError = "";
+async function httpGetBinary(url, headers, capBytes) {
+  const enc = normalizeUrl(url);
+  const candidates = [];
+  if (enc && enc !== url) candidates.push(enc);
+  candidates.push(url);
+  const limit = capBytes || HEAD_MAX_BYTES;
+
+  for (let ci = 0; ci < candidates.length; ci++) {
+    const u = candidates[ci];
+    if (typeof fetch === "function") {
+      let ac = null;
+      let timer = null;
+      try {
+        if (typeof AbortController !== "undefined") {
+          ac = new AbortController();
+          timer = setTimeout(function () { try { ac.abort(); } catch (e) {} }, HTTP_TIMEOUT_MS);
+        }
+        const res = await fetch(u, { method: "GET", headers: headers, signal: ac ? ac.signal : undefined });
+        if (res && (res.ok || res.status === 206)) {
+          let ab = null;
+          if (res.status !== 206) ab = await readCappedBody(res, limit);
+          if (!ab && typeof res.arrayBuffer === "function") ab = await res.arrayBuffer();
+          if (ab && ab.byteLength) return ab;
+        } else if (res && isTerminalHttpStatus(res.status)) {
+          if (res.status === 401 || res.status === 403 || res.status === 416) return null;
+          // 404 时：若是首个编码候选且存在未编码候选则允许试下一候选，但不再回退同 URL 的 axios
+          continue;
+        }
+      } catch (e) {} finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    if (axios) {
+      try {
+        const resp = await axios.get(u, {
+          headers: headers,
+          responseType: "arraybuffer",
+          timeout: HTTP_TIMEOUT_MS,
+          maxContentLength: limit * 2,
+          validateStatus: function (st) { return st >= 200 && st < 300; }
+        });
+        const ab = toArrayBuffer(resp.data);
+        if (ab && ab.byteLength) return ab;
+      } catch (e) {
+        const st = e && e.response && e.response.status;
+        if (st === 401 || st === 403 || st === 416) return null;
+      }
+    }
+  }
+  return null;
+}
+
+async function httpGetText(url, headers) {
   const enc = normalizeUrl(url);
   const candidates = [];
   if (enc && enc !== url) candidates.push(enc);
@@ -1354,128 +1986,280 @@ async function httpGetHeadBuffer(url, headers) {
       try {
         if (typeof AbortController !== "undefined") {
           ac = new AbortController();
-          timer = setTimeout(function () { try { ac.abort(); } catch (e) {} }, 9000);
+          timer = setTimeout(function () { try { ac.abort(); } catch (e) {} }, HTTP_TIMEOUT_MS);
         }
         const res = await fetch(u, { method: "GET", headers: headers, signal: ac ? ac.signal : undefined });
-        if (res && (res.ok || res.status === 206)) {
-          let ab = null;
-          if (res.status !== 206) ab = await readCappedBody(res, RANGE_BYTES + 1);
-          if (!ab && typeof res.arrayBuffer === "function") ab = await res.arrayBuffer();
-          if (ab && ab.byteLength) return ab;
-          lastHttpError += ";fetch-empty";
-        } else {
-          lastHttpError += ";fetch-status:" + (res && res.status);
+        if (res && (res.ok || res.status === 206) && typeof res.text === "function") {
+          const txt = await res.text();
+          if (txt) return txt;
+        } else if (res && isTerminalHttpStatus(res.status)) {
+          if (res.status === 401 || res.status === 403) return null;
+          continue;
         }
-      } catch (e) {
-        lastHttpError += ";fetch:" + (e && e.message);
-      } finally {
+      } catch (e) {} finally {
         if (timer) clearTimeout(timer);
       }
-    } else {
-      lastHttpError += ";no-fetch";
     }
+
     if (axios) {
       try {
         const resp = await axios.get(u, {
           headers: headers,
-          responseType: "arraybuffer",
-          timeout: 8000,
+          responseType: "text",
+          timeout: HTTP_TIMEOUT_MS,
           validateStatus: function (st) { return st >= 200 && st < 300; }
         });
-        const ab = toArrayBuffer(resp.data);
-        if (ab && ab.byteLength) return ab;
-        lastHttpError += ";axios-empty";
+        if (typeof resp.data === "string") return resp.data;
       } catch (e) {
-        lastHttpError += ";axios:" + ((e && e.response && e.response.status) || (e && e.message));
+        const st = e && e.response && e.response.status;
+        if (st === 401 || st === 403) return null;
       }
     }
   }
   return null;
 }
 
-async function fetchMetaBuffer(client, fullPath) {
-  const userVars = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
-  const auth = "Basic " + toBase64(userVars.username + ":" + userVars.password);
+async function fetchRangeBuffer(client, fullPath, rangeHeader, capBytes) {
+  const headers = { "Range": rangeHeader };
+  const auth = getAuthHeader();
+  if (auth) headers["Authorization"] = auth;
   const downloadUrl = client.getFileDownloadLink(fullPath);
-  return await httpGetHeadBuffer(downloadUrl, {
-    "Authorization": auth,
-    "Range": "bytes=0-" + RANGE_BYTES
-  });
+  return await httpGetBinary(downloadUrl, headers, capBytes);
 }
 
-async function httpGetText(url, headers) {
-  const enc = normalizeUrl(url);
-  const candidates = [];
-  if (enc && enc !== url) candidates.push(enc);
-  candidates.push(url);
-  for (let ci = 0; ci < candidates.length; ci++) {
-    const u = candidates[ci];
-    if (typeof fetch === "function") {
-      try {
-        const res = await fetch(u, { method: "GET", headers: headers });
-        if (res && (res.ok || res.status === 206) && typeof res.text === "function") {
-          const txt = await res.text();
-          if (txt) return txt;
-        }
-      } catch (e) {}
-    }
-    if (axios) {
-      try {
-        const resp = await axios.get(u, { headers: headers, responseType: "text", timeout: 8000, validateStatus: function (st) { return st >= 200 && st < 300; } });
-        if (typeof resp.data === "string") return resp.data;
-      } catch (e) {}
+// 同目录同名 .lrc 旁挂歌词：优先用扫描索引精确查找（0 次无效 404），冷启动再回退探测
+async function fetchSidecarLrc(client, fullPath) {
+  const norm = normalizeWebdavPath(fullPath);
+  const slash = norm.lastIndexOf("/");
+  const dot = norm.lastIndexOf(".");
+  const base = (dot > slash) ? norm.slice(0, dot) : norm;
+
+  const headers = {};
+  const auth = getAuthHeader();
+  if (auth) headers["Authorization"] = auth;
+
+  if (cachedData.lrcMap) {
+    const exact = cachedData.lrcMap.get((base + ".lrc").toLowerCase());
+    if (!exact) return null;
+    try {
+      const url = client.getFileDownloadLink(exact);
+      const txt = await httpGetText(url, headers);
+      return (txt && txt.trim()) ? txt : null;
+    } catch (e) {
+      return null;
     }
   }
-  return null;
-}
 
-// 同目录同名 .lrc 旁挂歌词（内嵌标签没有时才用）
-async function fetchSidecarLrc(client, fullPath) {
-  const slash = fullPath.lastIndexOf("/");
-  const dot = fullPath.lastIndexOf(".");
-  const base = (dot > slash) ? fullPath.slice(0, dot) : fullPath;
-  const uv = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
-  const auth = "Basic " + toBase64(uv.username + ":" + uv.password);
+  // 冷启动（未扫描目录直接续播）时探测 .lrc / .LRC
   const candidates = [base + ".lrc", base + ".LRC"];
   for (let i = 0; i < candidates.length; i++) {
     try {
       const url = client.getFileDownloadLink(candidates[i]);
-      const txt = await httpGetText(url, { "Authorization": auth });
+      const txt = await httpGetText(url, headers);
       if (txt && txt.trim()) return txt;
     } catch (e) {}
   }
   return null;
 }
 
+// 统一的元数据加载与请求合并：getMusicInfo 与 getLyric 共享单次网络请求与缓存
+async function fetchAndParseMeta(client, fullPath, needSidecar) {
+  const normPath = normalizeWebdavPath(fullPath);
+  const existing = cachedData.metaCache.get(normPath);
+
+  // 已命中缓存：如果不需要旁挂歌词、或已有内嵌歌词、或已经查过旁挂歌词，直接返回
+  if (existing && (!needSidecar || existing.rawLyric || existing.sidecarChecked)) {
+    return existing;
+  }
+
+  // 若头部元数据尚未解析，复用并发中的 Promise
+  let baseEntry = existing;
+  if (!baseEntry) {
+    let inflight = cachedData.metaInFlight.get(normPath);
+    if (!inflight) {
+      inflight = (async function () {
+        const entry = { album: null, rawLyric: null, sidecarChecked: false };
+        try {
+          const headBuf = await fetchRangeBuffer(client, normPath, "bytes=0-" + (HEAD_INIT_BYTES - 1), HEAD_INIT_BYTES);
+          if (headBuf && headBuf.byteLength) {
+            let parsed = parseEmbeddedMetadata(headBuf);
+            entry.album = parsed.album || null;
+            entry.rawLyric = parsed.lyric || null;
+
+            // 自适应补拉：遇到超大内嵌封面导致标签超过 256KB 时补拉一次
+            if (!entry.rawLyric && parsed.needMoreHeadBytes > headBuf.byteLength) {
+              const targetBytes = Math.min(HEAD_MAX_BYTES, parsed.needMoreHeadBytes);
+              const bigBuf = await fetchRangeBuffer(client, normPath, "bytes=0-" + (targetBytes - 1), targetBytes);
+              if (bigBuf && bigBuf.byteLength > headBuf.byteLength) {
+                parsed = parseEmbeddedMetadata(bigBuf);
+                if (parsed.album) entry.album = parsed.album;
+                if (parsed.lyric) entry.rawLyric = parsed.lyric;
+              }
+            }
+
+            // 尾部读取：APE 文件或 moov 在末尾的 MP4/M4A
+            if ((!entry.rawLyric || !entry.album) && parsed.needTail) {
+              const tailBuf = await fetchRangeBuffer(client, normPath, "bytes=-" + TAIL_BYTES, TAIL_BYTES);
+              if (tailBuf && tailBuf.byteLength) {
+                const tailParsed = parseTailMetadata(tailBuf, { album: entry.album, lyric: entry.rawLyric });
+                if (tailParsed.album) entry.album = tailParsed.album;
+                if (tailParsed.lyric) entry.rawLyric = tailParsed.lyric;
+              }
+            }
+          }
+        } catch (e) {}
+
+        if (entry.album) {
+          if (!cachedData.fileMetaMap[normPath]) cachedData.fileMetaMap[normPath] = {};
+          cachedData.fileMetaMap[normPath].album = entry.album;
+        }
+        lruSet(cachedData.metaCache, normPath, entry, META_CACHE_LIMIT);
+        return entry;
+      })();
+      cachedData.metaInFlight.set(normPath, inflight);
+      inflight.then(
+        function () { cachedData.metaInFlight.delete(normPath); },
+        function () { cachedData.metaInFlight.delete(normPath); }
+      );
+    }
+    baseEntry = await inflight;
+  }
+
+  // 内嵌无歌词且需要歌词时，查同目录 .lrc（避免重复查）
+  if (needSidecar && !baseEntry.rawLyric && !baseEntry.sidecarChecked) {
+    baseEntry.sidecarChecked = true;
+    try {
+      const sidecar = await fetchSidecarLrc(client, normPath);
+      if (sidecar) baseEntry.rawLyric = sidecar;
+    } catch (e) {}
+  }
+
+  return baseEntry;
+}
+
+/* ==================== 插件核心方法 ==================== */
+
+async function searchMusic(query, page) {
+  const files = await ensureFileCache();
+  const filtered = (!query || query.trim() === "")
+    ? files
+    : filterByQuery(files, query, function (file) { return file.filename || ""; });
+  const paged = paginate(filtered, page, PAGE_SIZE);
+  return { isEnd: paged.isEnd, data: paged.data.map(mapFileToMusicItem) };
+}
+
+function shuffleArray(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+  }
+  return arr;
+}
+
+// 伴奏 / 纯音乐 / inst 判定（随机播放时排除）
+const INST_RE = /(伴奏|纯音乐|无人声|伴唱|instrumental|off\s*vocal|karaoke|カラオケ|インスト)|(^|[^a-z])inst([^a-z]|$)/i;
+function isInstrumental(name) {
+  return INST_RE.test(String(name || ""));
+}
+
+async function getTopLists() {
+  getClient();
+  const spList = cachedData.searchPathList && cachedData.searchPathList.length ? cachedData.searchPathList : ["/"];
+  const data = [
+    { id: "@recent", title: "最近添加", mode: "recent", artist: PLUGIN_NAME },
+    { id: "@random", title: "随机 100", mode: "random", artist: PLUGIN_NAME }
+  ];
+  spList.forEach(function (p) {
+    data.push({ id: p, title: p, mode: "path", artist: PLUGIN_NAME });
+  });
+  return [{ title: PLUGIN_NAME, data: data }];
+}
+
+async function getTopListDetail(topListItem, page) {
+  const p = page && page > 0 ? page : 1;
+  if (!topListItem || !topListItem.id) return { musicList: [], isEnd: true };
+
+  let mode = topListItem.mode || "";
+  const id = topListItem.id;
+  if (!mode && id.charAt(0) === "@") mode = id.slice(1);
+  if (!mode) mode = "path";
+
+  if (mode === "all" || mode === "recent" || mode === "random") {
+    const allFiles = await ensureFileCache();
+    if (mode === "random") {
+      const pool = allFiles.filter(function (f) { return !isInstrumental(f.filename || f.basename); });
+      const files = shuffleArray(pool.slice());
+      return { musicList: files.slice(0, PAGE_SIZE).map(mapFileToMusicItem), isEnd: true };
+    }
+    const files = mode === "recent"
+      ? allFiles.slice().sort(function (a, b) { return fileTimeMs(b) - fileTimeMs(a); })
+      : allFiles;
+    const paged = paginate(files, p, PAGE_SIZE);
+    return { musicList: paged.data.map(mapFileToMusicItem), isEnd: paged.isEnd };
+  }
+
+  // 指定路径：优先复用缓存并分页
+  const files = await getFolderFiles(id, true);
+  const paged = paginate(files, p, PAGE_SIZE);
+  return { musicList: paged.data.map(mapFileToMusicItem), isEnd: paged.isEnd };
+}
+
+// 歌单：递归包含子目录（支持分页与缓存复用）
+async function getPlaylistInfo(playlistItem, page) {
+  if (!playlistItem || !playlistItem.id) return { musicList: [], isEnd: true };
+  const files = await getFolderFiles(playlistItem.id, true);
+  const paged = paginate(files, page, PAGE_SIZE);
+  return { musicList: paged.data.map(mapFileToMusicItem), isEnd: paged.isEnd };
+}
+
+// 专辑：只列该文件夹直属歌曲（支持分页与缓存复用）
+async function getAlbumInfo(albumItem, page) {
+  if (!albumItem || !albumItem.id) return { musicList: [], isEnd: true };
+  const files = await getFolderFiles(albumItem.id, false);
+  const paged = paginate(files, page, PAGE_SIZE);
+  return { musicList: paged.data.map(mapFileToMusicItem), isEnd: paged.isEnd };
+}
+
+async function getMediaSource(musicItem) {
+  const client = getClient();
+  if (!client || !musicItem || !musicItem.id) return null;
+
+  try {
+    const rawUrl = client.getFileDownloadLink(musicItem.id);
+    const url = normalizeUrl(rawUrl);
+    const headers = {};
+    const auth = getAuthHeader();
+    if (auth) headers["Authorization"] = auth;
+    return { url: url, headers: headers };
+  } catch (error) {
+    return null;
+  }
+}
+
 async function getMusicInfo(musicItem) {
   if (!musicItem || !musicItem.id) return null;
-
   const client = getClient();
   if (!client) return null;
 
-  const fullPath = musicItem.id;
-  const userVars = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
-  const globalOffset = userVars.globalOffset || 0;
-
+  const fullPath = normalizeWebdavPath(musicItem.id);
   const meta = cachedData.fileMetaMap[fullPath] || {};
   if (!meta.ext) meta.ext = formatMusicInfo(fullPath).ext;
 
-  try {
-    const buffer = await fetchMetaBuffer(client, fullPath);
-    if (buffer) {
-      const parsed = parseEmbeddedMetadata(buffer);
-      if (parsed.album) meta.album = parsed.album;
-      if (parsed.lyric) {
-        cachedData.lyric[fullPath] = processLyric(parsed.lyric, globalOffset);
-      }
-    }
-  } catch (e) {}
-
+  const parsed = await fetchAndParseMeta(client, fullPath, false);
+  if (parsed && parsed.album) meta.album = parsed.album;
   cachedData.fileMetaMap[fullPath] = meta;
 
-  return Object.assign({}, musicItem, {
-    album: buildAlbumString(meta.ext, meta.size, meta.album)
-  });
+  // 若冷启动重启续播导致 meta.size 缺失，保留原 musicItem.album 中的格式与大小，仅追加内嵌专辑名
+  if (!meta.size && musicItem.album) {
+    if (!meta.album) return null;
+    const baseParts = String(musicItem.album).split(" | ").slice(0, 2);
+    if (baseParts.length === 2) {
+      return { album: baseParts.concat([meta.album.trim()]).join(" | ") };
+    }
+    return { album: meta.album.trim() };
+  }
+
+  return { album: buildAlbumString(meta.ext, meta.size, meta.album) };
 }
 
 async function getLyric(musicItem) {
@@ -1483,48 +2267,35 @@ async function getLyric(musicItem) {
 
   let fullPath = musicItem.id;
   if (fullPath.indexOf("lyr1:") === 0) fullPath = fullPath.slice(5);
-
-  if (cachedData.lyric[fullPath]) return cachedData.lyric[fullPath];
+  fullPath = normalizeWebdavPath(fullPath);
 
   const client = getClient();
   if (!client) return { rawLrc: "" };
 
-  const userVars = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
-  const globalOffset = userVars.globalOffset || 0;
+  const userVars = getUserVars();
+  const globalOffset = parseInt(userVars.globalOffset, 10) || 0;
+  const structured = isStructuredLyricSupported();
+  const resultCacheKey = fullPath + "\0" + globalOffset + "\0" + (structured ? "1" : "0");
 
-  let lyricText = null;
-
-  try {
-    const buffer = await fetchMetaBuffer(client, fullPath);
-    if (buffer) {
-      const parsed = parseEmbeddedMetadata(buffer);
-      if (parsed.album) {
-        if (!cachedData.fileMetaMap[fullPath]) cachedData.fileMetaMap[fullPath] = {};
-        cachedData.fileMetaMap[fullPath].album = parsed.album;
-      }
-      if (parsed.lyric) lyricText = parsed.lyric;
-    }
-  } catch (err) {}
-
-  // 内嵌标签没有歌词时，尝试同目录同名 .lrc 旁挂文件
-  if (!lyricText) {
-    try { lyricText = await fetchSidecarLrc(client, fullPath); } catch (e) {}
+  if (cachedData.lyricResultCache.has(resultCacheKey)) {
+    return cachedData.lyricResultCache.get(resultCacheKey);
   }
 
-  if (lyricText) {
-    const result = processLyric(lyricText, globalOffset);
-    cachedData.lyric[fullPath] = result;
+  const entry = await fetchAndParseMeta(client, fullPath, true);
+  if (entry && entry.rawLyric) {
+    const result = processLyric(entry.rawLyric, globalOffset, structured);
+    lruSet(cachedData.lyricResultCache, resultCacheKey, result, LYRIC_RESULT_CACHE_LIMIT);
     return result;
   }
 
   return { rawLrc: "" };
 }
 
-// 拆分多人演唱（如 "孙燕姿_蔡健雅" -> ["孙燕姿","蔡健雅"]）
+// 拆分多人演唱（如 "孙燕姿_蔡健雅" / "周杰伦 / 费玉清" -> 单个歌手数组）
 function splitArtists(s) {
   const raw = String(s || "").trim();
   if (!raw) return [];
-  const parts = raw.split(/[_、;；,，]+/);
+  const parts = raw.split(/[_\/／、;；,，]+/);
   const out = [];
   const seen = {};
   for (let i = 0; i < parts.length; i++) {
@@ -1538,68 +2309,76 @@ function splitArtists(s) {
   return out;
 }
 
-// 作者（歌手）：取「搜索结果里歌曲」的演唱者（来自文件名，可多人），返回 ArtistItem(name)
-async function searchArtists(query) {
-  await ensureFileCache();
-  const files = cachedData.cacheFileList || [];
+// 作者（歌手）：取搜索命中的歌曲演唱者（来自文件名，可多人）
+async function searchArtists(query, page) {
+  const files = await ensureFileCache();
   const q = String(query == null ? "" : query).trim();
   const base = q ? filterByQuery(files, q, function (f) { return f.filename || ""; }) : files;
+  const fmt = getFilenameFormat();
   const map = new Map();
-  base.forEach(function (f) {
+
+  for (let idx = 0; idx < base.length; idx++) {
+    const f = base[idx];
     const bn = f.basename || (f.filename ? f.filename.split("/").pop() : "");
-    const info = formatMusicInfo(bn);
+    const info = formatMusicInfo(bn, fmt);
     const names = splitArtists(info.artist);
     for (let i = 0; i < names.length; i++) {
       const name = names[i];
       const key = name.toLowerCase();
-      if (!map.has(key)) map.set(key, { id: name, name: name, platform: "WebDAV(Tag)", worksNum: 0 });
+      if (!map.has(key)) map.set(key, { id: name, name: name, worksNum: 0 });
       map.get(key).worksNum++;
     }
-  });
-  let arr = Array.from(map.values());
+  }
+
+  const arr = Array.from(map.values());
   arr.sort(function (x, y) { return naturalCompare(x.name, y.name); });
-  return { isEnd: true, data: arr };
+  return paginate(arr, page, PAGE_SIZE);
 }
 
 // 作者作品：music=该歌手全部歌曲(分页)，album=这些歌曲所在专辑文件夹
 async function getArtistWorks(artistItem, page, type) {
-  page = page && page > 0 ? page : 1;
+  const p = page && page > 0 ? page : 1;
   if (!artistItem) return { isEnd: true, data: [] };
   const artistName = artistItem.name || artistItem.id || "";
   if (!artistName) return { isEnd: true, data: [] };
-  await ensureFileCache();
+
+  const allFiles = await ensureFileCache();
+  const fmt = getFilenameFormat();
   const key = String(artistName).toLowerCase();
-  const files = (cachedData.cacheFileList || []).filter(function (f) {
+  const files = allFiles.filter(function (f) {
     const bn = f.basename || (f.filename ? f.filename.split("/").pop() : "");
-    const names = splitArtists(formatMusicInfo(bn).artist);
-    for (let i = 0; i < names.length; i++) { if (names[i].toLowerCase() === key) return true; }
+    const names = splitArtists(formatMusicInfo(bn, fmt).artist);
+    for (let i = 0; i < names.length; i++) {
+      if (names[i].toLowerCase() === key) return true;
+    }
     return false;
   });
 
   if (type === "album") {
     const albumMap = new Map();
-    files.forEach(function (f) {
-      if (!f.filename) return;
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (!f.filename) continue;
       const idx = f.filename.lastIndexOf("/");
-      if (idx <= 0) return;
+      if (idx <= 0) continue;
       const folder = f.filename.slice(0, idx);
       const name = folder.split("/").pop();
-      if (!albumMap.has(folder)) albumMap.set(folder, { id: folder, title: name, artist: artistName, platform: "WebDAV(Tag)" });
-    });
-    let albums = Array.from(albumMap.values());
+      if (!albumMap.has(folder)) {
+        albumMap.set(folder, { id: folder, title: name, artist: artistName });
+      }
+    }
+    const albums = Array.from(albumMap.values());
     albums.sort(function (x, y) { return naturalCompare(x.title, y.title); });
-    return { isEnd: true, data: albums };
+    return paginate(albums, p, PAGE_SIZE);
   }
 
-  const sorted = sortFiles(files, getSortMode());
-  const start = (page - 1) * TOP_PAGE_SIZE;
-  const slice = sorted.slice(start, start + TOP_PAGE_SIZE).map(mapFileToMusicItem);
-  return { isEnd: start + TOP_PAGE_SIZE >= sorted.length, data: slice };
+  const paged = paginate(files, p, PAGE_SIZE);
+  return { isEnd: paged.isEnd, data: paged.data.map(mapFileToMusicItem) };
 }
 
-async function searchPlaylists(query) {
-  await ensureFileCache();
-  const uv = env.getUserVariables ? env.getUserVariables() : (env.userVariables || {});
+async function searchPlaylists(query, page) {
+  const files = await ensureFileCache();
+  const uv = getUserVars();
   const treeMode = String((uv && uv.playlistTree) || "1") !== "0";
   const spList = cachedData.searchPathList && cachedData.searchPathList.length ? cachedData.searchPathList : ["/"];
   const sheetMap = new Map();
@@ -1607,92 +2386,101 @@ async function searchPlaylists(query) {
   if (treeMode) {
     const treeKey = spList.join(",");
     let treeSheets;
-    if (cachedData.treeCache && cachedData.treeCache.ref === cachedData.cacheFileList && cachedData.treeCache.key === treeKey) {
+    if (cachedData.treeCache && cachedData.treeCache.ref === files && cachedData.treeCache.key === treeKey) {
       treeSheets = cachedData.treeCache.sheets;
     } else {
-      treeSheets = buildTreeSheets(spList, cachedData.cacheFileList);
-      cachedData.treeCache = { ref: cachedData.cacheFileList, key: treeKey, sheets: treeSheets };
+      treeSheets = buildTreeSheets(spList, files);
+      cachedData.treeCache = { ref: files, key: treeKey, sheets: treeSheets };
     }
     treeSheets.forEach(function (s) {
-      sheetMap.set(s.id, { id: s.id, platform: "WebDAV(Tag)", title: s.title, artist: "WebDAV(Tag)", __order: s.order });
+      sheetMap.set(s.id, { id: s.id, title: s.title, artist: PLUGIN_NAME, __order: s.order });
     });
   } else {
-    (cachedData.cacheFileList || []).forEach(function (file) {
+    files.forEach(function (file) {
       if (!file.filename) return;
       const parts = file.filename.split("/");
       parts.pop();
       const folderPath = parts.join("/") || "/";
       const folderName = parts[parts.length - 1] || "根目录";
       if (!sheetMap.has(folderPath)) {
-        sheetMap.set(folderPath, { id: folderPath, platform: "WebDAV(Tag)", title: folderName, artist: "WebDAV(Tag)" });
+        sheetMap.set(folderPath, { id: folderPath, title: folderName, artist: PLUGIN_NAME });
       }
     });
     spList.forEach(function (rawSp) {
-      let sp = String(rawSp || "/").trim() || "/";
-      if (sp.length > 1) sp = sp.replace(/\/+$/, "");
+      const sp = normalizeWebdavPath(rawSp);
       const prefix = sp === "/" ? "/" : sp + "/";
-      (cachedData.cacheFileList || []).forEach(function (file) {
-        if (!file.filename) return;
-        if (file.filename.indexOf(prefix) !== 0) return;
+      files.forEach(function (file) {
+        if (!file.filename || file.filename.indexOf(prefix) !== 0) return;
         const rest = file.filename.slice(prefix.length);
         if (rest.indexOf("/") === -1) return;
         const seg = rest.split("/")[0];
         if (!seg) return;
         const folderPath = sp === "/" ? "/" + seg : sp + "/" + seg;
         if (!sheetMap.has(folderPath)) {
-          sheetMap.set(folderPath, { id: folderPath, platform: "WebDAV(Tag)", title: seg, artist: "WebDAV(Tag)" });
+          sheetMap.set(folderPath, { id: folderPath, title: seg, artist: PLUGIN_NAME });
         }
       });
     });
   }
 
-  let allSheets = Array.from(sheetMap.values());
+  const allSheets = Array.from(sheetMap.values());
   if (treeMode) {
     allSheets.sort(function (a, b) { return a.__order - b.__order; });
     allSheets.forEach(function (x) { delete x.__order; });
   }
   const filteredSheets = filterByQuery(allSheets, query, function (sheet) { return sheet.title + " " + sheet.id; });
-  return { isEnd: true, data: filteredSheets };
+  return paginate(filteredSheets, page, PAGE_SIZE);
 }
 
 // 专辑：只列“直接包含音频文件”的文件夹（不含子目录、不列中间层容器）
-async function searchAlbums(query) {
-  await ensureFileCache();
+async function searchAlbums(query, page) {
+  const files = await ensureFileCache();
   const folderMap = new Map();
-  (cachedData.cacheFileList || []).forEach(function (file) {
+  files.forEach(function (file) {
     if (!file.filename) return;
     const parts = file.filename.split("/");
     parts.pop();
     const folderPath = parts.join("/") || "/";
     const folderName = parts[parts.length - 1] || "根目录";
     if (!folderMap.has(folderPath)) {
-      folderMap.set(folderPath, { id: folderPath, platform: "WebDAV(Tag)", title: folderName, artist: "WebDAV(Tag)" });
+      folderMap.set(folderPath, { id: folderPath, title: folderName, artist: PLUGIN_NAME });
     }
   });
-  let arr = Array.from(folderMap.values());
+  const arr = Array.from(folderMap.values());
   arr.sort(function (a, b) { return naturalCompare(a.title, b.title); });
   const filtered = filterByQuery(arr, query, function (x) { return x.title + " " + x.id; });
-  return { isEnd: true, data: filtered };
+  return paginate(filtered, page, PAGE_SIZE);
 }
 
 async function search(query, page, type) {
-  if (type === "music") return searchMusic(query);
-  if (type === "artist") return searchArtists(query);
-  if (type === "album") return searchAlbums(query);
-  if (type === "sheet" || type === "playlist") return searchPlaylists(query);
+  const p = page && page > 0 ? page : 1;
+  if (type === "music") return searchMusic(query, p);
+  if (type === "artist") return searchArtists(query, p);
+  if (type === "album") return searchAlbums(query, p);
+  if (type === "sheet" || type === "playlist") return searchPlaylists(query, p);
 
   if (type === "lyric") {
-    const musicRes = await searchMusic(query);
-    const list = musicRes.data || [];
-    const lyricsList = [];
-    for (let i = 0; i < Math.min(list.length, 3); i++) {
-      const item = list[i];
-      const lrcObj = await getLyric(item);
-      if (lrcObj && lrcObj.rawLrc) {
-        // 用合成 id，避免与当前歌曲 id 完全相同而被 MusicFree 判定为“不能关联到自身”
-        lyricsList.push({ title: item.title, artist: item.artist, id: "lyr1:" + item.id, rawLrc: lrcObj.rawLrc, translation: lrcObj.translation || undefined });
-      }
-    }
+    if (p > 1) return { isEnd: true, data: [] };
+    const musicRes = await searchMusic(query, 1);
+    const candidates = (musicRes.data || []).slice(0, 5);
+    const settled = await Promise.all(candidates.map(async function (item) {
+      try {
+        const lrcObj = await getLyric(item);
+        if (lrcObj && lrcObj.rawLrc) {
+          return {
+            title: item.title,
+            artist: item.artist,
+            // 合成 id，避免与当前歌曲 id 相同而被 MusicFree 判定为“不能关联到自身”
+            id: "lyr1:" + item.id,
+            rawLrc: lrcObj.rawLrc,
+            rawLrcTxt: stripLrcTimestamps(lrcObj.rawLrc),
+            translation: lrcObj.translation || undefined
+          };
+        }
+      } catch (e) {}
+      return null;
+    }));
+    const lyricsList = settled.filter(Boolean).slice(0, 3);
     return { isEnd: true, data: lyricsList };
   }
 
@@ -1700,13 +2488,13 @@ async function search(query, page, type) {
 }
 
 module.exports = {
-  platform: "WebDAV(Tag)",
+  platform: PLUGIN_NAME,
   author: "yiano",
   description: "使用此插件前先配置用户变量",
   userVariables: [
     { key: "url", name: "WebDAV地址", hint: "例如: https://example.com/dav" },
-    { key: "username", name: "用户名" },
-    { key: "password", name: "密码", type: "password" },
+    { key: "username", name: "用户名", hint: "匿名访问可留空" },
+    { key: "password", name: "密码", type: "password", hint: "匿名访问可留空" },
     { key: "searchPath", name: "存放歌曲的路径", hint: "多个路径用逗号分隔，例如: /Music,/Audio" },
     { key: "globalOffset", name: "全局歌词偏移(ms)", hint: "例如: 500(提前半秒) 或 -500(推迟半秒)，默认为 0" },
     { key: "sortOrder", name: "排序方式(填数字)", hint: "1=修改时间新→旧(默认)  2=旧→新  3=名称升序  4=名称降序  5=服务器顺序" },
@@ -1714,7 +2502,7 @@ module.exports = {
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
   ],
-  version: "0.9.1",
+  version: "1.0.0",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album", "artist"],
 
