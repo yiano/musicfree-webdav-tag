@@ -38,7 +38,9 @@ try { CryptoJS = require("crypto-js"); } catch (e) { CryptoJS = null; }
 
 const PLUGIN_NAME = "WebDAV(Tag)";
 const CACHE_TTL = 60 * 60 * 1000;
-const SCAN_CONCURRENCY = 4;
+const SCAN_CONCURRENCY = 8;
+const SCAN_MIN_CONCURRENCY = 2;
+const SCAN_MAX_CONCURRENCY = 32;
 const PAGE_SIZE = 100;
 const HEAD_INIT_BYTES = 262144;         // 首包读取 256KB
 const HEAD_MAX_BYTES = 4 * 1024 * 1024; // 遇超大内嵌封面时最多补拉至 4MB
@@ -1430,6 +1432,7 @@ function getClient() {
     }
 
     cachedData = createEmptyCache();
+    scanLimit.setLimit(getScanConcurrency());
     cachedData.url = url;
     cachedData.username = username;
     cachedData.password = password;
@@ -1449,28 +1452,58 @@ function getClient() {
   return cachedData.client;
 }
 
-// 并发限流器：限制同时进行的目录请求数，避免拖垮服务器
-function makeLimiter(n) {
+function getScanConcurrency() {
+  const v = getUserVars();
+  const n = parseInt(v && v.scanConcurrency, 10);
+  if (!isFinite(n) || n < 1) return SCAN_CONCURRENCY;
+  return Math.min(SCAN_MAX_CONCURRENCY, n);
+}
+
+// 自适应并发限流器：默认 8 并发（支持 scanConcurrency 1-32）；遇限流/超时自动降级避免打垮服务器
+function makeAdaptiveLimiter(initialLimit, minLimit) {
+  let limit = initialLimit;
+  let floorLimit = minLimit;
   let active = 0;
   const queue = [];
-  function run() {
-    while (active < n && queue.length) {
+  function runNext() {
+    while (active < limit && queue.length) {
       const job = queue.shift();
       active++;
       Promise.resolve()
         .then(job.fn)
         .then(function (v) { job.resolve(v); }, function (e) { job.reject(e); })
-        .then(function () { active--; run(); });
+        .then(function () { active--; runNext(); });
     }
   }
-  return function (fn) {
+  function schedule(fn) {
     return new Promise(function (resolve, reject) {
       queue.push({ fn: fn, resolve: resolve, reject: reject });
-      run();
+      runNext();
     });
+  }
+  schedule.throttle = function () {
+    if (limit > floorLimit) {
+      limit = Math.max(floorLimit, Math.floor(limit / 2));
+    }
   };
+  schedule.setLimit = function (n) {
+    const target = Math.max(1, Math.min(SCAN_MAX_CONCURRENCY, parseInt(n, 10) || initialLimit));
+    limit = target;
+    floorLimit = Math.min(minLimit, target);
+    runNext();
+  };
+  return schedule;
 }
-const scanLimit = makeLimiter(SCAN_CONCURRENCY);
+const scanLimit = makeAdaptiveLimiter(SCAN_CONCURRENCY, SCAN_MIN_CONCURRENCY);
+
+function isNonRetryableScanError(err) {
+  const st = err && (err.status || (err.response && err.response.status));
+  return st === 401 || st === 403 || st === 404;
+}
+
+function delayMs(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
 
 function isAudioItem(item) {
   return (item.mime && item.mime.indexOf("audio") === 0) ||
@@ -1490,18 +1523,38 @@ function fileTimeMs(file) {
   return isNaN(t) ? 0 : t;
 }
 
-// 递归扫描：收集音频文件并顺带索引 .lrc 旁挂文件，同时预计算 _mtimeMs
+// 递归扫描：自适应并发 + 目录去重 + 失败降速重试；顺带索引 .lrc 并预计算 _mtimeMs
 async function getAudioFilesFromDirectory(client, path, recursive, lrcMapOut, throwOnRootError) {
   const out = [];
+  const visitedDirs = new Set();
   const rootPath = normalizeWebdavPath(path);
 
+  async function fetchDirOnce(p) {
+    return await scanLimit(function () { return client.getDirectoryContents(p); });
+  }
+
   async function walk(p, isRoot) {
+    const normDir = normalizeWebdavPath(p);
+    if (visitedDirs.has(normDir)) return;
+    visitedDirs.add(normDir);
+
     let items = [];
     try {
-      items = await scanLimit(function () { return client.getDirectoryContents(p); });
+      items = await fetchDirOnce(p);
     } catch (e) {
-      if (isRoot && throwOnRootError) throw e;
-      return;
+      if (isNonRetryableScanError(e)) {
+        if (isRoot && throwOnRootError) throw e;
+        return;
+      }
+      // 遇限流/瞬时异常：自动降低并发并退避重试一次
+      scanLimit.throttle();
+      try {
+        await delayMs(300);
+        items = await fetchDirOnce(p);
+      } catch (e2) {
+        if (isRoot && throwOnRootError) throw e2;
+        return;
+      }
     }
     if (!Array.isArray(items)) return;
     const dirs = [];
@@ -1509,7 +1562,10 @@ async function getAudioFilesFromDirectory(client, path, recursive, lrcMapOut, th
       const item = items[i];
       if (!item) continue;
       if (item.type === "directory") {
-        if (recursive && item.filename) dirs.push(item.filename);
+        if (recursive && item.filename) {
+          const childNorm = normalizeWebdavPath(item.filename);
+          if (!visitedDirs.has(childNorm)) dirs.push(item.filename);
+        }
       } else if (item.type === "file") {
         if (isAudioItem(item)) {
           item._mtimeMs = fileTimeMs(item);
@@ -1648,10 +1704,10 @@ function buildAlbumString(ext, size, parsedAlbum) {
   return parts.join(" | ");
 }
 
-function mapFileToMusicItem(file) {
+function mapFileToMusicItem(file, fmt) {
   const fullPathId = file.filename || file.basename;
   const pureName = file.basename || (file.filename ? file.filename.split("/").pop() : "unknown");
-  const info = formatMusicInfo(pureName);
+  const info = formatMusicInfo(pureName, fmt);
   const size = file.size || (file.data && file.data.size) || 0;
 
   const prev = cachedData.fileMetaMap[fullPathId];
@@ -1668,6 +1724,11 @@ function mapFileToMusicItem(file) {
     artist: info.artist,
     album: buildAlbumString(info.ext, cachedData.fileMetaMap[fullPathId].size, parsedAlbum)
   };
+}
+
+function mapFilesToMusicItems(files) {
+  const fmt = getFilenameFormat();
+  return (files || []).map(function (f) { return mapFileToMusicItem(f, fmt); });
 }
 
 // ---------- 搜索匹配（别名 + 多关键词 + 忽略全半角/括号） ----------
@@ -1778,6 +1839,7 @@ async function ensureFileCache() {
 
   if (!cachedData.cacheFileList || cachedData.cacheFileList.length === 0 || cacheExpired) {
     if (!cachedData.fetchPromise) {
+      scanLimit.setLimit(getScanConcurrency());
       const cacheRef = cachedData;
       cacheRef.fetchPromise = (async function () {
         const searchPaths = cacheRef.searchPathList && cacheRef.searchPathList.length > 0
@@ -2177,7 +2239,7 @@ async function searchMusic(query, page) {
     ? files
     : filterByQuery(files, query, function (file) { return file.filename || ""; });
   const paged = paginate(filtered, page, PAGE_SIZE);
-  return { isEnd: paged.isEnd, data: paged.data.map(mapFileToMusicItem) };
+  return { isEnd: paged.isEnd, data: mapFilesToMusicItems(paged.data) };
 }
 
 function shuffleArray(arr) {
@@ -2221,19 +2283,19 @@ async function getTopListDetail(topListItem, page) {
     if (mode === "random") {
       const pool = allFiles.filter(function (f) { return !isInstrumental(f.filename || f.basename); });
       const files = shuffleArray(pool.slice());
-      return { musicList: files.slice(0, PAGE_SIZE).map(mapFileToMusicItem), isEnd: true };
+      return { musicList: mapFilesToMusicItems(files.slice(0, PAGE_SIZE)), isEnd: true };
     }
     const files = mode === "recent"
       ? allFiles.slice().sort(function (a, b) { return fileTimeMs(b) - fileTimeMs(a); })
       : allFiles;
     const paged = paginate(files, p, PAGE_SIZE);
-    return { musicList: paged.data.map(mapFileToMusicItem), isEnd: paged.isEnd };
+    return { musicList: mapFilesToMusicItems(paged.data), isEnd: paged.isEnd };
   }
 
   // 指定路径：优先复用缓存并分页
   const files = await getFolderFiles(id, true);
   const paged = paginate(files, p, PAGE_SIZE);
-  return { musicList: paged.data.map(mapFileToMusicItem), isEnd: paged.isEnd };
+  return { musicList: mapFilesToMusicItems(paged.data), isEnd: paged.isEnd };
 }
 
 // 歌单：递归包含子目录（支持分页与缓存复用）
@@ -2241,7 +2303,7 @@ async function getPlaylistInfo(playlistItem, page) {
   if (!playlistItem || !playlistItem.id) return { musicList: [], isEnd: true };
   const files = await getFolderFiles(playlistItem.id, true);
   const paged = paginate(files, page, PAGE_SIZE);
-  return { musicList: paged.data.map(mapFileToMusicItem), isEnd: paged.isEnd };
+  return { musicList: mapFilesToMusicItems(paged.data), isEnd: paged.isEnd };
 }
 
 // 专辑：只列该文件夹直属歌曲（支持分页与缓存复用）
@@ -2249,7 +2311,7 @@ async function getAlbumInfo(albumItem, page) {
   if (!albumItem || !albumItem.id) return { musicList: [], isEnd: true };
   const files = await getFolderFiles(albumItem.id, false);
   const paged = paginate(files, page, PAGE_SIZE);
-  return { musicList: paged.data.map(mapFileToMusicItem), isEnd: paged.isEnd };
+  return { musicList: mapFilesToMusicItems(paged.data), isEnd: paged.isEnd };
 }
 
 async function getMediaSource(musicItem) {
@@ -2405,7 +2467,7 @@ async function getArtistWorks(artistItem, page, type) {
   }
 
   const paged = paginate(files, p, PAGE_SIZE);
-  return { isEnd: paged.isEnd, data: paged.data.map(mapFileToMusicItem) };
+  return { isEnd: paged.isEnd, data: mapFilesToMusicItems(paged.data) };
 }
 
 async function searchPlaylists(query, page) {
@@ -2494,7 +2556,7 @@ async function search(query, page, type) {
   if (type === "lyric") {
     if (p > 1) return { isEnd: true, data: [] };
     const musicRes = await searchMusic(query, 1);
-    const candidates = (musicRes.data || []).slice(0, 5);
+    const candidates = (musicRes.data || []).slice(0, 3);
     const settled = await Promise.all(candidates.map(async function (item) {
       try {
         const lrcObj = await getLyric(item);
@@ -2532,9 +2594,10 @@ module.exports = {
     { key: "sortOrder", name: "排序方式(填数字)", hint: "1=修改时间新→旧(默认)  2=旧→新  3=名称升序  4=名称降序  5=服务器顺序" },
     { key: "filenameFormat", name: "文件名格式(填数字)", hint: "1=歌名-歌手(默认，如 青花瓷 - 周杰伦)  2=歌手-歌名(如 周杰伦 - 青花瓷)" },
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
-    { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
+    { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" },
+    { key: "scanConcurrency", name: "扫描并发数(可选)", hint: "默认 8，范围 1-32；自建 NAS / 宽松网盘可填 12-24，遇限流自动降速重试" }
   ],
-  version: "1.0.1",
+  version: "1.0.2",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album", "artist"],
 
