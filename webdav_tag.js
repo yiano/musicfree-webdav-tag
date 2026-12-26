@@ -1884,6 +1884,45 @@ function normalizeUrl(u) {
   }
 }
 
+function stripUrlCredentials(u) {
+  try {
+    const parsed = new URL(u);
+    if (parsed.username || parsed.password) {
+      parsed.username = "";
+      parsed.password = "";
+    }
+    return parsed.toString();
+  } catch (e) {
+    try { return encodeURI(u).replace(/^(https?:\/\/)[^/@]+@/i, "$1"); } catch (e2) { return u; }
+  }
+}
+
+function buildDirectEncodedUrl(baseUrl, fullPath) {
+  if (!baseUrl || !fullPath) return null;
+  try {
+    const base = stripUrlCredentials(baseUrl).replace(/\/+$/, "");
+    const norm = normalizeWebdavPath(fullPath);
+    const encodedPath = norm.split("/").map(function (seg) { return encodeURIComponent(seg); }).join("/");
+    return base + encodedPath;
+  } catch (e) {
+    return null;
+  }
+}
+
+function buildRequestCandidates(url, fullPath) {
+  const candidates = [];
+  const seen = {};
+  function add(u) {
+    if (u && !seen[u]) { seen[u] = 1; candidates.push(u); }
+  }
+  // 优先去掉 URL 中 webdav 库嵌入的 user:pass@（避免 WHATWG fetch 直接抛 TypeError: URL includes credentials）
+  add(stripUrlCredentials(url));
+  if (fullPath && cachedData.url) add(buildDirectEncodedUrl(cachedData.url, fullPath));
+  add(normalizeUrl(url));
+  add(url);
+  return candidates;
+}
+
 function isTerminalHttpStatus(status) {
   return status === 401 || status === 403 || status === 404 || status === 410 || status === 416;
 }
@@ -1919,11 +1958,8 @@ async function readCappedBody(res, limit) {
   }
 }
 
-async function httpGetBinary(url, headers, capBytes) {
-  const enc = normalizeUrl(url);
-  const candidates = [];
-  if (enc && enc !== url) candidates.push(enc);
-  candidates.push(url);
+async function httpGetBinary(url, headers, capBytes, fullPath) {
+  const candidates = buildRequestCandidates(url, fullPath);
   const limit = capBytes || HEAD_MAX_BYTES;
 
   for (let ci = 0; ci < candidates.length; ci++) {
@@ -1944,7 +1980,7 @@ async function httpGetBinary(url, headers, capBytes) {
           if (ab && ab.byteLength) return ab;
         } else if (res && isTerminalHttpStatus(res.status)) {
           if (res.status === 401 || res.status === 403 || res.status === 416) return null;
-          // 404 时：若是首个编码候选且存在未编码候选则允许试下一候选，但不再回退同 URL 的 axios
+          // 404 时继续尝试下一个编码候选 URL，但不再对同 URL 盲目回退 axios
           continue;
         }
       } catch (e) {} finally {
@@ -1958,7 +1994,6 @@ async function httpGetBinary(url, headers, capBytes) {
           headers: headers,
           responseType: "arraybuffer",
           timeout: HTTP_TIMEOUT_MS,
-          maxContentLength: limit * 2,
           validateStatus: function (st) { return st >= 200 && st < 300; }
         });
         const ab = toArrayBuffer(resp.data);
@@ -1972,11 +2007,8 @@ async function httpGetBinary(url, headers, capBytes) {
   return null;
 }
 
-async function httpGetText(url, headers) {
-  const enc = normalizeUrl(url);
-  const candidates = [];
-  if (enc && enc !== url) candidates.push(enc);
-  candidates.push(url);
+async function httpGetText(url, headers, fullPath) {
+  const candidates = buildRequestCandidates(url, fullPath);
 
   for (let ci = 0; ci < candidates.length; ci++) {
     const u = candidates[ci];
@@ -2024,7 +2056,7 @@ async function fetchRangeBuffer(client, fullPath, rangeHeader, capBytes) {
   const auth = getAuthHeader();
   if (auth) headers["Authorization"] = auth;
   const downloadUrl = client.getFileDownloadLink(fullPath);
-  return await httpGetBinary(downloadUrl, headers, capBytes);
+  return await httpGetBinary(downloadUrl, headers, capBytes, fullPath);
 }
 
 // 同目录同名 .lrc 旁挂歌词：优先用扫描索引精确查找（0 次无效 404），冷启动再回退探测
@@ -2043,7 +2075,7 @@ async function fetchSidecarLrc(client, fullPath) {
     if (!exact) return null;
     try {
       const url = client.getFileDownloadLink(exact);
-      const txt = await httpGetText(url, headers);
+      const txt = await httpGetText(url, headers, exact);
       return (txt && txt.trim()) ? txt : null;
     } catch (e) {
       return null;
@@ -2055,7 +2087,7 @@ async function fetchSidecarLrc(client, fullPath) {
   for (let i = 0; i < candidates.length; i++) {
     try {
       const url = client.getFileDownloadLink(candidates[i]);
-      const txt = await httpGetText(url, headers);
+      const txt = await httpGetText(url, headers, candidates[i]);
       if (txt && txt.trim()) return txt;
     } catch (e) {}
   }
@@ -2502,7 +2534,7 @@ module.exports = {
     { key: "playlistTree", name: "目录树编号模式", hint: "1=歌单按目录层级编号显示(1 / 1.1 / 1.1.2，默认)；0=旧的平铺模式" },
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" }
   ],
-  version: "1.0.0",
+  version: "1.0.1",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album", "artist"],
 
