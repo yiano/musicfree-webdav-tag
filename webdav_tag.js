@@ -42,13 +42,14 @@ const SCAN_CONCURRENCY = 8;
 const SCAN_MIN_CONCURRENCY = 2;
 const SCAN_MAX_CONCURRENCY = 32;
 const PAGE_SIZE = 100;
-const HEAD_INIT_BYTES = 131072;         // 首包读取 128KB（覆盖绝大多数 FLAC/OGG/MP3 标签，切歌取词更快）
+const HEAD_INIT_BYTES = 65536;          // 首包读取 64KB（覆盖绝大多数 FLAC/OGG/MP3 歌词，切歌并发拉流更快）
 const HEAD_MAX_BYTES = 4 * 1024 * 1024; // 遇超大内嵌封面时最多补拉至 4MB
 const TAIL_BYTES = 262144;              // 尾部读取 256KB（APE / 尾部 moov 的 M4A）
 const META_CACHE_LIMIT = 200;           // 原始标签/歌词缓存上限
 const LYRIC_RESULT_CACHE_LIMIT = 100;   // 已处理歌词结果缓存上限
-const HTTP_ATTEMPT_TIMEOUT_MS = 4500;   // 单次通道尝试超时（确保可在 MusicFree 10s 窗口内完成回退）
-const HTTP_TOTAL_BUDGET_MS = 8800;      // 单次取词 HTTP 总时间预算
+const HTTP_PRIMARY_TIMEOUT_MS = 7200;   // 主通道单次超时（避免 Alist/网盘冷 302 在 4.5s 被过早掐断）
+const HTTP_FALLBACK_TIMEOUT_MS = 3500;  // 回退/重试超时
+const HTTP_TOTAL_BUDGET_MS = 9200;      // 单次取词 HTTP 总时间预算（严格落在 MusicFree 10s 内）
 
 let cachedData = createEmptyCache();
 
@@ -2039,6 +2040,34 @@ async function readCappedBody(res, limit) {
   }
 }
 
+async function fetchBinaryOnce(u, headers, limit, timeoutMs) {
+  let ac = null;
+  let timer = null;
+  let timedOut = false;
+  try {
+    if (typeof AbortController !== "undefined") {
+      ac = new AbortController();
+      timer = setTimeout(function () {
+        timedOut = true;
+        try { ac.abort(); } catch (e) {}
+      }, timeoutMs);
+    }
+    const res = await fetch(u, { method: "GET", headers: headers, signal: ac ? ac.signal : undefined });
+    if (res && (res.ok || res.status === 206)) {
+      let ab = null;
+      if (res.status !== 206) ab = await readCappedBody(res, limit);
+      if (!ab && typeof res.arrayBuffer === "function") ab = await res.arrayBuffer();
+      if (ab && ab.byteLength) return { ok: true, buffer: ab, status: res.status };
+      return { ok: false, status: res.status, timedOut: false };
+    }
+    return { ok: false, status: res ? res.status : 0, timedOut: false };
+  } catch (e) {
+    return { ok: false, status: 0, timedOut: timedOut };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function httpGetBinary(url, headers, capBytes, fullPath, deadline) {
   const candidates = buildRequestCandidates(url, fullPath);
   const limit = capBytes || HEAD_MAX_BYTES;
@@ -2047,36 +2076,31 @@ async function httpGetBinary(url, headers, capBytes, fullPath, deadline) {
   for (let ci = 0; ci < candidates.length; ci++) {
     const u = candidates[ci];
     if (typeof fetch === "function") {
-      const remain = endAt - Date.now();
-      if (remain < 400) break;
-      const attemptMs = Math.min(HTTP_ATTEMPT_TIMEOUT_MS, remain);
-      let ac = null;
-      let timer = null;
-      try {
-        if (typeof AbortController !== "undefined") {
-          ac = new AbortController();
-          timer = setTimeout(function () { try { ac.abort(); } catch (e) {} }, attemptMs);
+      const remain1 = endAt - Date.now();
+      if (remain1 < 400) break;
+      const t1 = Math.min(ci === 0 ? HTTP_PRIMARY_TIMEOUT_MS : HTTP_FALLBACK_TIMEOUT_MS, remain1);
+      const r1 = await fetchBinaryOnce(u, headers, limit, t1);
+      if (r1.ok) return r1.buffer;
+      if (r1.status === 401 || r1.status === 403 || r1.status === 416) return null;
+      if (r1.status === 404 || r1.status === 410) continue;
+
+      // 若 Alist/网盘冷链接在切歌瞬间快速报错（如 500/502/连接重置），短暂退避 350ms 后重试一次（此时播放器通常已预热 302）
+      if (!r1.timedOut && ci === 0 && (endAt - Date.now() >= 1500)) {
+        await delayMs(350);
+        const remainRetry = endAt - Date.now();
+        if (remainRetry >= 800) {
+          const rRetry = await fetchBinaryOnce(u, headers, limit, Math.min(HTTP_FALLBACK_TIMEOUT_MS, remainRetry));
+          if (rRetry.ok) return rRetry.buffer;
+          if (rRetry.status === 401 || rRetry.status === 403 || rRetry.status === 416) return null;
+          if (rRetry.status === 404 || rRetry.status === 410) continue;
         }
-        const res = await fetch(u, { method: "GET", headers: headers, signal: ac ? ac.signal : undefined });
-        if (res && (res.ok || res.status === 206)) {
-          let ab = null;
-          if (res.status !== 206) ab = await readCappedBody(res, limit);
-          if (!ab && typeof res.arrayBuffer === "function") ab = await res.arrayBuffer();
-          if (ab && ab.byteLength) return ab;
-        } else if (res && isTerminalHttpStatus(res.status)) {
-          if (res.status === 401 || res.status === 403 || res.status === 416) return null;
-          // 404 时继续尝试下一个编码候选 URL，但不再对同 URL 盲目回退 axios
-          continue;
-        }
-      } catch (e) {} finally {
-        if (timer) clearTimeout(timer);
       }
     }
 
     if (axios) {
       const remain = endAt - Date.now();
-      if (remain < 400) break;
-      const attemptMs = Math.min(HTTP_ATTEMPT_TIMEOUT_MS, remain);
+      if (remain < 800) break;
+      const attemptMs = Math.min(HTTP_FALLBACK_TIMEOUT_MS, remain);
       try {
         const resp = await axios.get(u, {
           headers: headers,
@@ -2089,8 +2113,11 @@ async function httpGetBinary(url, headers, capBytes, fullPath, deadline) {
       } catch (e) {
         const st = e && e.response && e.response.status;
         if (st === 401 || st === 403 || st === 416) return null;
+        if (st === 404 || st === 410) continue;
       }
     }
+    // 非 404 错误时不再盲试其他编码候选 URL（避免无效消耗时间预算）
+    break;
   }
   return null;
 }
@@ -2104,7 +2131,7 @@ async function httpGetText(url, headers, fullPath, deadline) {
     if (typeof fetch === "function") {
       const remain = endAt - Date.now();
       if (remain < 400) break;
-      const attemptMs = Math.min(HTTP_ATTEMPT_TIMEOUT_MS, remain);
+      const attemptMs = Math.min(ci === 0 ? HTTP_PRIMARY_TIMEOUT_MS : HTTP_FALLBACK_TIMEOUT_MS, remain);
       let ac = null;
       let timer = null;
       try {
@@ -2127,8 +2154,8 @@ async function httpGetText(url, headers, fullPath, deadline) {
 
     if (axios) {
       const remain = endAt - Date.now();
-      if (remain < 400) break;
-      const attemptMs = Math.min(HTTP_ATTEMPT_TIMEOUT_MS, remain);
+      if (remain < 800) break;
+      const attemptMs = Math.min(HTTP_FALLBACK_TIMEOUT_MS, remain);
       try {
         const resp = await axios.get(u, {
           headers: headers,
@@ -2140,8 +2167,10 @@ async function httpGetText(url, headers, fullPath, deadline) {
       } catch (e) {
         const st = e && e.response && e.response.status;
         if (st === 401 || st === 403) return null;
+        if (st === 404 || st === 410) continue;
       }
     }
+    break;
   }
   return null;
 }
@@ -2646,7 +2675,7 @@ module.exports = {
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" },
     { key: "scanConcurrency", name: "扫描并发数(可选)", hint: "默认 8，范围 1-32；自建 NAS / 宽松网盘可填 12-24，遇限流自动降速重试" }
   ],
-  version: "1.0.3",
+  version: "1.0.4",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album", "artist"],
 
