@@ -42,12 +42,13 @@ const SCAN_CONCURRENCY = 8;
 const SCAN_MIN_CONCURRENCY = 2;
 const SCAN_MAX_CONCURRENCY = 32;
 const PAGE_SIZE = 100;
-const HEAD_INIT_BYTES = 262144;         // 首包读取 256KB
+const HEAD_INIT_BYTES = 131072;         // 首包读取 128KB（覆盖绝大多数 FLAC/OGG/MP3 标签，切歌取词更快）
 const HEAD_MAX_BYTES = 4 * 1024 * 1024; // 遇超大内嵌封面时最多补拉至 4MB
 const TAIL_BYTES = 262144;              // 尾部读取 256KB（APE / 尾部 moov 的 M4A）
 const META_CACHE_LIMIT = 200;           // 原始标签/歌词缓存上限
 const LYRIC_RESULT_CACHE_LIMIT = 100;   // 已处理歌词结果缓存上限
-const HTTP_TIMEOUT_MS = 8500;
+const HTTP_ATTEMPT_TIMEOUT_MS = 4500;   // 单次通道尝试超时（确保可在 MusicFree 10s 窗口内完成回退）
+const HTTP_TOTAL_BUDGET_MS = 8800;      // 单次取词 HTTP 总时间预算
 
 let cachedData = createEmptyCache();
 
@@ -500,13 +501,25 @@ function parseFlacBlocks(bytes, view, flacPos, result) {
   }
 }
 
-// Ogg（支持 Vorbis 与 Opus，并按 OggS 分页重组跨页 Comment 包）
+// Ogg（支持 Vorbis 与 Opus，按 OggS 分页重组跨页 Comment 包；支持在超大封面截断前提前提取歌词）
 function parseOggPackets(bytes, view, result) {
   let pos = 0;
-  let packets = [];
+  const packets = [];
   let curChunks = [];
   let curLen = 0;
   let truncated = false;
+
+  function flushPacket() {
+    const pkt = new Uint8Array(curLen);
+    let off = 0;
+    for (let ci = 0; ci < curChunks.length; ci++) {
+      pkt.set(curChunks[ci], off);
+      off += curChunks[ci].length;
+    }
+    packets.push(pkt);
+    curChunks = [];
+    curLen = 0;
+  }
 
   while (pos + 27 <= bytes.length && packets.length < 2) {
     if (bytes[pos] !== 0x4F || bytes[pos + 1] !== 0x67 || bytes[pos + 2] !== 0x67 || bytes[pos + 3] !== 0x53) break;
@@ -516,7 +529,17 @@ function parseOggPackets(bytes, view, result) {
     let payloadPos = pos + headerLen;
     let pagePayloadLen = 0;
     for (let s = 0; s < numSegs; s++) pagePayloadLen += bytes[pos + 27 + s];
-    if (payloadPos + pagePayloadLen > bytes.length) { truncated = true; break; }
+
+    if (payloadPos + pagePayloadLen > bytes.length) {
+      // 页尾部被 Range 截断时，仍收集已拿到的前缀字节，以便先提取排在封面之前的 LYRICS / ALBUM
+      if (payloadPos < bytes.length) {
+        const avail = bytes.subarray(payloadPos, bytes.length);
+        curChunks.push(avail);
+        curLen += avail.length;
+      }
+      truncated = true;
+      break;
+    }
 
     for (let s = 0; s < numSegs; s++) {
       const segLen = bytes[pos + 27 + s];
@@ -526,19 +549,17 @@ function parseOggPackets(bytes, view, result) {
         payloadPos += segLen;
       }
       if (segLen < 255) {
-        const pkt = new Uint8Array(curLen);
-        let off = 0;
-        for (let ci = 0; ci < curChunks.length; ci++) {
-          pkt.set(curChunks[ci], off);
-          off += curChunks[ci].length;
-        }
-        packets.push(pkt);
-        curChunks = [];
-        curLen = 0;
+        flushPacket();
         if (packets.length >= 2) break;
       }
     }
     pos = pos + headerLen + pagePayloadLen;
+  }
+
+  // 若第 2 个包（Comment 包）因尾部超大内嵌封面而未完整结束，也先把已收到的前缀拼起来尝试解析
+  if (packets.length === 1 && curLen > 8) {
+    flushPacket();
+    truncated = true;
   }
 
   if (packets.length >= 2) {
@@ -547,17 +568,16 @@ function parseOggPackets(bytes, view, result) {
     // Ogg Vorbis: 0x03 + "vorbis"
     if (pkt.length > 7 && pkt[0] === 0x03 && readAscii(pkt, 1, 6) === "vorbis") {
       extractVorbisComments(pkt, pktView, 7, pkt.length, result);
-      return;
-    }
-    // Ogg Opus: "OpusTags"
-    if (pkt.length > 8 && readAscii(pkt, 0, 8) === "OpusTags") {
+      if (result.lyric) return;
+    } else if (pkt.length > 8 && readAscii(pkt, 0, 8) === "OpusTags") {
+      // Ogg Opus: "OpusTags"
       extractVorbisComments(pkt, pktView, 8, pkt.length, result);
-      return;
+      if (result.lyric) return;
     }
   }
 
   if (truncated && !result.lyric) {
-    result.needMoreHeadBytes = Math.min(HEAD_MAX_BYTES, Math.max(bytes.length * 2, 1048576));
+    result.needMoreHeadBytes = Math.min(HEAD_MAX_BYTES, Math.max(bytes.length * 4, 1048576));
   }
 }
 
@@ -1980,8 +2000,7 @@ function buildRequestCandidates(url, fullPath) {
   // 优先去掉 URL 中 webdav 库嵌入的 user:pass@（避免 WHATWG fetch 直接抛 TypeError: URL includes credentials）
   add(stripUrlCredentials(url));
   if (fullPath && cachedData.url) add(buildDirectEncodedUrl(cachedData.url, fullPath));
-  add(normalizeUrl(url));
-  add(url);
+  if (!candidates.length) add(normalizeUrl(url));
   return candidates;
 }
 
@@ -2020,19 +2039,23 @@ async function readCappedBody(res, limit) {
   }
 }
 
-async function httpGetBinary(url, headers, capBytes, fullPath) {
+async function httpGetBinary(url, headers, capBytes, fullPath, deadline) {
   const candidates = buildRequestCandidates(url, fullPath);
   const limit = capBytes || HEAD_MAX_BYTES;
+  const endAt = deadline || (Date.now() + HTTP_TOTAL_BUDGET_MS);
 
   for (let ci = 0; ci < candidates.length; ci++) {
     const u = candidates[ci];
     if (typeof fetch === "function") {
+      const remain = endAt - Date.now();
+      if (remain < 400) break;
+      const attemptMs = Math.min(HTTP_ATTEMPT_TIMEOUT_MS, remain);
       let ac = null;
       let timer = null;
       try {
         if (typeof AbortController !== "undefined") {
           ac = new AbortController();
-          timer = setTimeout(function () { try { ac.abort(); } catch (e) {} }, HTTP_TIMEOUT_MS);
+          timer = setTimeout(function () { try { ac.abort(); } catch (e) {} }, attemptMs);
         }
         const res = await fetch(u, { method: "GET", headers: headers, signal: ac ? ac.signal : undefined });
         if (res && (res.ok || res.status === 206)) {
@@ -2051,11 +2074,14 @@ async function httpGetBinary(url, headers, capBytes, fullPath) {
     }
 
     if (axios) {
+      const remain = endAt - Date.now();
+      if (remain < 400) break;
+      const attemptMs = Math.min(HTTP_ATTEMPT_TIMEOUT_MS, remain);
       try {
         const resp = await axios.get(u, {
           headers: headers,
           responseType: "arraybuffer",
-          timeout: HTTP_TIMEOUT_MS,
+          timeout: attemptMs,
           validateStatus: function (st) { return st >= 200 && st < 300; }
         });
         const ab = toArrayBuffer(resp.data);
@@ -2069,18 +2095,22 @@ async function httpGetBinary(url, headers, capBytes, fullPath) {
   return null;
 }
 
-async function httpGetText(url, headers, fullPath) {
+async function httpGetText(url, headers, fullPath, deadline) {
   const candidates = buildRequestCandidates(url, fullPath);
+  const endAt = deadline || (Date.now() + HTTP_TOTAL_BUDGET_MS);
 
   for (let ci = 0; ci < candidates.length; ci++) {
     const u = candidates[ci];
     if (typeof fetch === "function") {
+      const remain = endAt - Date.now();
+      if (remain < 400) break;
+      const attemptMs = Math.min(HTTP_ATTEMPT_TIMEOUT_MS, remain);
       let ac = null;
       let timer = null;
       try {
         if (typeof AbortController !== "undefined") {
           ac = new AbortController();
-          timer = setTimeout(function () { try { ac.abort(); } catch (e) {} }, HTTP_TIMEOUT_MS);
+          timer = setTimeout(function () { try { ac.abort(); } catch (e) {} }, attemptMs);
         }
         const res = await fetch(u, { method: "GET", headers: headers, signal: ac ? ac.signal : undefined });
         if (res && (res.ok || res.status === 206) && typeof res.text === "function") {
@@ -2096,11 +2126,14 @@ async function httpGetText(url, headers, fullPath) {
     }
 
     if (axios) {
+      const remain = endAt - Date.now();
+      if (remain < 400) break;
+      const attemptMs = Math.min(HTTP_ATTEMPT_TIMEOUT_MS, remain);
       try {
         const resp = await axios.get(u, {
           headers: headers,
           responseType: "text",
-          timeout: HTTP_TIMEOUT_MS,
+          timeout: attemptMs,
           validateStatus: function (st) { return st >= 200 && st < 300; }
         });
         if (typeof resp.data === "string") return resp.data;
@@ -2113,16 +2146,16 @@ async function httpGetText(url, headers, fullPath) {
   return null;
 }
 
-async function fetchRangeBuffer(client, fullPath, rangeHeader, capBytes) {
+async function fetchRangeBuffer(client, fullPath, rangeHeader, capBytes, deadline) {
   const headers = { "Range": rangeHeader };
   const auth = getAuthHeader();
   if (auth) headers["Authorization"] = auth;
   const downloadUrl = client.getFileDownloadLink(fullPath);
-  return await httpGetBinary(downloadUrl, headers, capBytes, fullPath);
+  return await httpGetBinary(downloadUrl, headers, capBytes, fullPath, deadline);
 }
 
 // 同目录同名 .lrc 旁挂歌词：优先用扫描索引精确查找（0 次无效 404），冷启动再回退探测
-async function fetchSidecarLrc(client, fullPath) {
+async function fetchSidecarLrc(client, fullPath, deadline) {
   const norm = normalizeWebdavPath(fullPath);
   const slash = norm.lastIndexOf("/");
   const dot = norm.lastIndexOf(".");
@@ -2137,7 +2170,7 @@ async function fetchSidecarLrc(client, fullPath) {
     if (!exact) return null;
     try {
       const url = client.getFileDownloadLink(exact);
-      const txt = await httpGetText(url, headers, exact);
+      const txt = await httpGetText(url, headers, exact, deadline);
       return (txt && txt.trim()) ? txt : null;
     } catch (e) {
       return null;
@@ -2147,9 +2180,10 @@ async function fetchSidecarLrc(client, fullPath) {
   // 冷启动（未扫描目录直接续播）时探测 .lrc / .LRC
   const candidates = [base + ".lrc", base + ".LRC"];
   for (let i = 0; i < candidates.length; i++) {
+    if (deadline && deadline - Date.now() < 400) break;
     try {
       const url = client.getFileDownloadLink(candidates[i]);
-      const txt = await httpGetText(url, headers, candidates[i]);
+      const txt = await httpGetText(url, headers, candidates[i], deadline);
       if (txt && txt.trim()) return txt;
     } catch (e) {}
   }
@@ -2166,24 +2200,27 @@ async function fetchAndParseMeta(client, fullPath, needSidecar) {
     return existing;
   }
 
+  const deadline = Date.now() + HTTP_TOTAL_BUDGET_MS;
+
   // 若头部元数据尚未解析，复用并发中的 Promise
   let baseEntry = existing;
   if (!baseEntry) {
     let inflight = cachedData.metaInFlight.get(normPath);
     if (!inflight) {
       inflight = (async function () {
-        const entry = { album: null, rawLyric: null, sidecarChecked: false };
+        const entry = { album: null, rawLyric: null, sidecarChecked: false, fetched: false };
         try {
-          const headBuf = await fetchRangeBuffer(client, normPath, "bytes=0-" + (HEAD_INIT_BYTES - 1), HEAD_INIT_BYTES);
+          const headBuf = await fetchRangeBuffer(client, normPath, "bytes=0-" + (HEAD_INIT_BYTES - 1), HEAD_INIT_BYTES, deadline);
           if (headBuf && headBuf.byteLength) {
+            entry.fetched = true;
             let parsed = parseEmbeddedMetadata(headBuf);
             entry.album = parsed.album || null;
             entry.rawLyric = parsed.lyric || null;
 
-            // 自适应补拉：遇到超大内嵌封面导致标签超过 256KB 时补拉一次
-            if (!entry.rawLyric && parsed.needMoreHeadBytes > headBuf.byteLength) {
+            // 自适应补拉：遇到超大内嵌封面导致标签超过 128KB 时，在剩余时间预算内补拉一次
+            if (!entry.rawLyric && parsed.needMoreHeadBytes > headBuf.byteLength && (deadline - Date.now() >= 800)) {
               const targetBytes = Math.min(HEAD_MAX_BYTES, parsed.needMoreHeadBytes);
-              const bigBuf = await fetchRangeBuffer(client, normPath, "bytes=0-" + (targetBytes - 1), targetBytes);
+              const bigBuf = await fetchRangeBuffer(client, normPath, "bytes=0-" + (targetBytes - 1), targetBytes, deadline);
               if (bigBuf && bigBuf.byteLength > headBuf.byteLength) {
                 parsed = parseEmbeddedMetadata(bigBuf);
                 if (parsed.album) entry.album = parsed.album;
@@ -2192,8 +2229,8 @@ async function fetchAndParseMeta(client, fullPath, needSidecar) {
             }
 
             // 尾部读取：APE 文件或 moov 在末尾的 MP4/M4A
-            if ((!entry.rawLyric || !entry.album) && parsed.needTail) {
-              const tailBuf = await fetchRangeBuffer(client, normPath, "bytes=-" + TAIL_BYTES, TAIL_BYTES);
+            if ((!entry.rawLyric || !entry.album) && parsed.needTail && (deadline - Date.now() >= 800)) {
+              const tailBuf = await fetchRangeBuffer(client, normPath, "bytes=-" + TAIL_BYTES, TAIL_BYTES, deadline);
               if (tailBuf && tailBuf.byteLength) {
                 const tailParsed = parseTailMetadata(tailBuf, { album: entry.album, lyric: entry.rawLyric });
                 if (tailParsed.album) entry.album = tailParsed.album;
@@ -2207,7 +2244,10 @@ async function fetchAndParseMeta(client, fullPath, needSidecar) {
           if (!cachedData.fileMetaMap[normPath]) cachedData.fileMetaMap[normPath] = {};
           cachedData.fileMetaMap[normPath].album = entry.album;
         }
-        lruSet(cachedData.metaCache, normPath, entry, META_CACHE_LIMIT);
+        // 仅在真正拉取到文件头字节时才写入缓存；网络超时/失败不写负缓存，避免锁死后续重试
+        if (entry.fetched) {
+          lruSet(cachedData.metaCache, normPath, entry, META_CACHE_LIMIT);
+        }
         return entry;
       })();
       cachedData.metaInFlight.set(normPath, inflight);
@@ -2219,12 +2259,19 @@ async function fetchAndParseMeta(client, fullPath, needSidecar) {
     baseEntry = await inflight;
   }
 
-  // 内嵌无歌词且需要歌词时，查同目录 .lrc（避免重复查）
-  if (needSidecar && !baseEntry.rawLyric && !baseEntry.sidecarChecked) {
-    baseEntry.sidecarChecked = true;
+  // 内嵌无歌词且需要歌词时，查同目录 .lrc（仅在预算充足且头部成功或未查过时）
+  if (needSidecar && !baseEntry.rawLyric && !baseEntry.sidecarChecked && (deadline - Date.now() >= 500)) {
+    if (baseEntry.fetched) baseEntry.sidecarChecked = true;
     try {
-      const sidecar = await fetchSidecarLrc(client, normPath);
-      if (sidecar) baseEntry.rawLyric = sidecar;
+      const sidecar = await fetchSidecarLrc(client, normPath, deadline);
+      if (sidecar) {
+        baseEntry.rawLyric = sidecar;
+        baseEntry.sidecarChecked = true;
+        if (!baseEntry.fetched) {
+          baseEntry.fetched = true;
+          lruSet(cachedData.metaCache, normPath, baseEntry, META_CACHE_LIMIT);
+        }
+      }
     } catch (e) {}
   }
 
@@ -2357,14 +2404,14 @@ async function getMusicInfo(musicItem) {
 }
 
 async function getLyric(musicItem) {
-  if (!musicItem || !musicItem.id) return { rawLrc: "" };
+  if (!musicItem || !musicItem.id) return null;
 
   let fullPath = musicItem.id;
   if (fullPath.indexOf("lyr1:") === 0) fullPath = fullPath.slice(5);
   fullPath = normalizeWebdavPath(fullPath);
 
   const client = getClient();
-  if (!client) return { rawLrc: "" };
+  if (!client) return null;
 
   const userVars = getUserVars();
   const globalOffset = parseInt(userVars.globalOffset, 10) || 0;
@@ -2378,11 +2425,13 @@ async function getLyric(musicItem) {
   const entry = await fetchAndParseMeta(client, fullPath, true);
   if (entry && entry.rawLyric) {
     const result = processLyric(entry.rawLyric, globalOffset, structured);
-    lruSet(cachedData.lyricResultCache, resultCacheKey, result, LYRIC_RESULT_CACHE_LIMIT);
-    return result;
+    if (result && result.rawLrc) {
+      lruSet(cachedData.lyricResultCache, resultCacheKey, result, LYRIC_RESULT_CACHE_LIMIT);
+      return result;
+    }
   }
 
-  return { rawLrc: "" };
+  return null;
 }
 
 // 拆分多人演唱（如 "孙燕姿_蔡健雅" / "周杰伦 / 费玉清" -> 单个歌手数组）
@@ -2597,7 +2646,7 @@ module.exports = {
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" },
     { key: "scanConcurrency", name: "扫描并发数(可选)", hint: "默认 8，范围 1-32；自建 NAS / 宽松网盘可填 12-24，遇限流自动降速重试" }
   ],
-  version: "1.0.2",
+  version: "1.0.3",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album", "artist"],
 
