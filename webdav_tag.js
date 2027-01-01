@@ -1962,28 +1962,24 @@ function toArrayBuffer(d) {
 }
 
 function normalizeUrl(u) {
-  try { return new URL(u).toString(); } catch (e) {
-    try { return encodeURI(u); } catch (e2) { return u; }
+  if (!u) return "";
+  const s = String(u);
+  if (/%[0-9A-Fa-f]{2}/.test(s)) return s;
+  try { return new URL(s).toString(); } catch (e) {
+    try { return encodeURI(s); } catch (e2) { return s; }
   }
 }
 
+// 纯正则剥离 URL 中的 user:pass@（兼容 React Native 安卓端 URL.username 未实现抛错，且绝不对已编码 URL 二次 encodeURI）
 function stripUrlCredentials(u) {
-  try {
-    const parsed = new URL(u);
-    if (parsed.username || parsed.password) {
-      parsed.username = "";
-      parsed.password = "";
-    }
-    return parsed.toString();
-  } catch (e) {
-    try { return encodeURI(u).replace(/^(https?:\/\/)[^/@]+@/i, "$1"); } catch (e2) { return u; }
-  }
+  if (!u) return "";
+  return String(u).replace(/^(https?:\/\/)[^/?#@]+@/i, "$1");
 }
 
 function buildDirectEncodedUrl(baseUrl, fullPath) {
   if (!baseUrl || !fullPath) return null;
   try {
-    const base = stripUrlCredentials(baseUrl).replace(/\/+$/, "");
+    const base = stripUrlCredentials(String(baseUrl).trim()).replace(/\/+$/, "");
     const norm = normalizeWebdavPath(fullPath);
     const encodedPath = norm.split("/").map(function (seg) { return encodeURIComponent(seg); }).join("/");
     return base + encodedPath;
@@ -1998,10 +1994,11 @@ function buildRequestCandidates(url, fullPath) {
   function add(u) {
     if (u && !seen[u]) { seen[u] = 1; candidates.push(u); }
   }
-  // 优先去掉 URL 中 webdav 库嵌入的 user:pass@（避免 WHATWG fetch 直接抛 TypeError: URL includes credentials）
-  add(stripUrlCredentials(url));
+  // 优先使用按路径段单次 encodeURIComponent 拼接的无凭据 URL（安卓/桌面均最稳，绝无二次编码）
   if (fullPath && cachedData.url) add(buildDirectEncodedUrl(cachedData.url, fullPath));
-  if (!candidates.length) add(normalizeUrl(url));
+  const stripped = stripUrlCredentials(url);
+  add(stripped);
+  add(normalizeUrl(stripped));
   return candidates;
 }
 
@@ -2113,11 +2110,8 @@ async function httpGetBinary(url, headers, capBytes, fullPath, deadline) {
       } catch (e) {
         const st = e && e.response && e.response.status;
         if (st === 401 || st === 403 || st === 416) return null;
-        if (st === 404 || st === 410) continue;
       }
     }
-    // 非 404 错误时不再盲试其他编码候选 URL（避免无效消耗时间预算）
-    break;
   }
   return null;
 }
@@ -2167,10 +2161,8 @@ async function httpGetText(url, headers, fullPath, deadline) {
       } catch (e) {
         const st = e && e.response && e.response.status;
         if (st === 401 || st === 403) return null;
-        if (st === 404 || st === 410) continue;
       }
     }
-    break;
   }
   return null;
 }
@@ -2675,7 +2667,7 @@ module.exports = {
     { key: "searchAliases", name: "搜索别名(可选)", hint: "格式：夜鹿=ヨルシカ|Yorushika；多组用分号(;)隔开。搜索任一名都能命中彼此" },
     { key: "scanConcurrency", name: "扫描并发数(可选)", hint: "默认 8，范围 1-32；自建 NAS / 宽松网盘可填 12-24，遇限流自动降速重试" }
   ],
-  version: "1.0.4",
+  version: "1.0.5",
   srcUrl: "https://raw.githubusercontent.com/yiano/musicfree-webdav-tag/main/webdav_tag.js",
   supportedSearchType: ["music", "lyric", "playlist", "album", "artist"],
 
